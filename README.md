@@ -486,6 +486,9 @@ take them without being replaced.
   Deposits and unrecognised arrivals wait out a deposit pause, and nothing
   lands while the receiver is disabled: such a compose stays queued at the
   endpoint, its USDT waiting in the receiver, and is delivered again later.
+  The call into `vault.depositToken` is given a fixed `DEPOSIT_GAS` (checked
+  against a gas floor up front) so a gas-starved compose reverts for retry
+  instead of turning a valid deposit into `OftUnrecognized`.
   The amount reported is the vault's measured balance change.
 - **Roles.** The receiver has no keys of its own; it reads the vault's. The
   vault's owner points it at the endpoint and the OFT with
@@ -758,6 +761,25 @@ operator. Registration is best-effort and retried; it never blocks a mint.
 - **Durable state**: each save is flushed to disk (file and directory) before
   the daemon acts on it, and a copy per day for the last 14 days is kept in
   `snapshots/` beside the state file.
+- **Issuance amounts from raw transactions**: `listissuances` reports
+  `assetamount: -1` both for a blinded issuance and for an explicit zero-amount
+  (token-only) issuance, making the two indistinguishable there. Supply
+  reconstruction therefore reads each issuance from the decoded raw
+  transaction, where an explicit amount (`assetamount`), a commitment
+  (`assetamountcommitment`), and no issuance are distinct.
+- **Unified asset state and token keys**: a unified stablecoin is a single
+  mapping keyed `unified:SYMBOL`, with `state.tokenRoutes[tokenKey]` pointing
+  every source at it and per-chain details (token, decimals, escrow, vault,
+  token program) in `mapping.sources`, never separate per-chain mappings
+  sharing an asset id. Because Ethereum addresses are case-insensitive hex
+  while Solana mints are case-sensitive base58, token keys are always
+  canonicalized with `normalizeTokenKey` (`daemon/lib/bridge.js`), never
+  blindly lowercased.
+- **Per-vault deposit keys and refund ids**: each vault numbers its deposits
+  from zero. The primary vault (`vaultAddress`) keeps the bare nonce as its
+  record key and the original refund-id form so existing records and on-chain
+  ids stay valid; additional watched vaults key deposits as `vault:nonce` and
+  include the vault address in their refund ids.
 
 ## HTTP API
 
@@ -1340,16 +1362,16 @@ Solana read close to H. A failed run shows as a failed unit
 
 | Path | What it is |
 |---|---|
-| `contracts/` | Foundry project: `src/CompagesVault.sol`, `src/CompagesOftReceiver.sol` (USDT0 and other LayerZero OFT arrivals into the vault), unit tests, the deploy script, `script/SafeOwner.s.sol` (moves the owner role to a Safe), `forge-std` as a git submodule, and `deployments/sepolia.json`, the deployed vaults |
-| `daemon/` | `compagesd.js`, the Node.js bridge daemon: `lib/bridge.js` (core logic), `lib/limiter.js` (the mint limiter), `lib/leaves.js` (deposits paid as Arca leaves), `lib/eth.js` (Ethereum side), `lib/sol.js` (Solana side: RPC client, keys, transaction builder), `lib/cctp-sol.js` (Circle CCTP V2 on Solana: burn and receive instructions, message parsing, attestation lookup), `lib/seqrpc.js` (Sequentia RPC), `lib/state.js` (persistence), `lib/api.js` (HTTP API + static server), `lib/porhistory.js` (serves the reserve snapshot history), `lib/alerts.js` (push alerts); `admin.js` is the operator CLI and `limiter-move.js` moves tokens into their mint limiters with the daemon stopped |
+| `contracts/` | Foundry project: `src/CompagesVault.sol`, `src/CompagesOftReceiver.sol` (USDT0 and other LayerZero OFT arrivals into the vault), unit tests, the deploy script, `script/SafeOwner.s.sol` (moves the owner role to a Safe), `forge-std` as a git submodule, and `deployments/sepolia.json`, which holds the immutable deployment facts of every deployed vault (never its mutable role holders) |
+| `daemon/` | `compagesd.js`, the Node.js bridge daemon: `lib/bridge.js` (core logic), `lib/limiter.js` (the mint limiter), `lib/leaves.js` (deposits paid as Arca leaves), `lib/burnonly.js` (issuer-operated burn-only sweep checks), `lib/eth.js` (Ethereum side), `lib/sol.js` (Solana side: RPC client, keys, transaction builder), `lib/cctp.js` (CCTP V2 consolidation and routing), `lib/cctp-sol.js` (Circle CCTP V2 on Solana: burn and receive instructions, message parsing, attestation lookup), `lib/seqrpc.js` (Sequentia RPC), `lib/state.js` (persistence), `lib/api.js` (HTTP API + static server), `lib/porhistory.js` (serves the reserve snapshot history), `lib/alerts.js` (push alerts); `admin.js` is the operator CLI and `limiter-move.js` moves tokens into their mint limiters with the daemon stopped |
 | `web/` | Static web front-end (no framework, no external dependencies), served by the daemon |
-| `watcher/` | `compages-watch.js`, the independent checker (see "The watcher"), with `lib/checks.js` and unit tests |
-| `reserves/` | The signed reserve snapshots (see "Signed reserve snapshots"): `snapshot.mjs` takes one, `verify.mjs` checks them, `keygen.mjs` creates the attestation key; `lib/format.mjs` is the format itself (canonical JSON, hashing, signature and chain checks), with unit tests and an end-to-end test against stand-in nodes |
+| `watcher/` | `compages-watch.js`, the independent checker (see "The watcher"), with network-free judgements in `lib/checks.js`, unit tests, and `vendor/` holding the `sequentia-contracts` address mirror and mint-limiter descriptor/vectors pinned by `vendor/PIN.json` (update all three files and the pin together). Keeps its own chain endpoints and package; imports only pure helpers from `daemon/lib`, never the daemon's state or chain view |
+| `reserves/` | The signed reserve snapshots (see "Signed reserve snapshots"): `snapshot.mjs` takes one, `verify.mjs` checks them, `keygen.mjs` creates the attestation key; `lib/format.mjs` is the format itself (canonical JSON, hashing, signature and chain checks), with unit tests and an end-to-end test against stand-in nodes. Reads the chains independently like the watcher (asking the daemon only for the asset list, Solana deposit addresses and recent CCTP burns in transit); `lib/format.mjs` depends only on `ethers` and is copied verbatim into `ConcatenaLabs/compages-reserves`, so format changes must be mirrored there as well |
 | `e2e/` | Full-stack end-to-end tests: `run-e2e.sh` (anvil + a mock Solana RPC + Sequentia `elementsregtest` + the real daemon and contracts) and `run-leaf-e2e.sh` (deposits paid as Arca leaves, on an anchored proof-of-stake regtest chain with an Arca operator; `leaf-chain.mjs` produces its blocks) and `run-issuer-e2e.sh` (an asset an Arca operator serves issuer-operated, checked by the daemon, the watcher through `mini-esplora.mjs`, and the snapshot tool) |
-| `docs/` | Runbooks: [`mint-limiter.md`](docs/mint-limiter.md), [`leaf-deposits.md`](docs/leaf-deposits.md), and the bridged USDC standard |
+| `docs/` | Runbooks and specs: [`mint-limiter.md`](docs/mint-limiter.md), [`leaf-deposits.md`](docs/leaf-deposits.md), [`issuer-operated.md`](docs/issuer-operated.md), and [`bridged-usdc-standard.md`](docs/bridged-usdc-standard.md) |
 | `contrib/` | `handover-rehearsal.sh`, the Circle hand-off rehearsal on a Sepolia fork (see "Rehearsing the hand-off to Circle"); `safe-owner.md`, the runbook for moving the vault owner to a Safe, and `safe-owner-rehearsal.sh`, its rehearsal on a Sepolia fork |
 
-The daemon's only runtime dependency is `ethers`.
+The daemon's only runtime dependency is `ethers` (`lib/sol.js` and `lib/cctp-sol.js` stay free of external dependencies).
 
 ## Testing
 
@@ -1667,10 +1689,11 @@ protocol documentation lives in
 
 Development happens on `main`; open pull requests against it. Before
 committing, run `forge test` and, for daemon changes, `npm test` in `daemon/`
-and `e2e/run-e2e.sh`; for watcher changes, `npm test` in `watcher/`. CI runs
-the same checks on the pull request.
-Never commit `config.json`, `operator.key`, or state files (they are
-`.gitignore`d; keep it that way).
+and `e2e/run-e2e.sh`; for watcher or reserve snapshot changes, `npm test` in
+`watcher/` or `reserves/`. CI runs the same checks on the pull request.
+Never commit `config.json`, `*.key`, mnemonic files (`*.words`), state files,
+or `e2e/run*` directories (they are `.gitignore`d; keep it that way, and avoid
+`git add -A` in a working checkout that holds live keys on disk).
 
 ## License
 
