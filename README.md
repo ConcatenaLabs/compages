@@ -685,11 +685,14 @@ required to reach `btcAnchorConfirmations`. Because consecutive Sequentia
 blocks share a Bitcoin anchor, this depth advances only as Bitcoin advances,
 which is precisely the finality that protects the release. The gate also
 requires the node's `anchorstatus` to be `"ok"` and, when the node reports it,
-the burn block to be committee-certified. If the node cannot report its
-anchor status, or does not validate anchors, nothing is final and releases
-wait. Only a local test chain that has no anchoring at all sets
-`allowUnanchoredFinality`, which falls back to a count of
-`seqConfirmations` Sequentia blocks.
+the legacy burn block to be committee-certified. A header with explicit
+`posfinal` requires a final proof, a standing anchor, no unresolved conflict,
+an operational chain and an integer `anchordepth` of at least 1. Both the
+height difference and any reported `anchordepth` must meet the configured
+threshold. If the node cannot report its anchor status, or does not validate
+anchors, releases wait. Only a local test chain that has no anchoring at all
+sets `allowUnanchoredFinality`, which falls back to a count of
+`seqConfirmations` Sequentia blocks for legacy headers.
 
 Choosing `btcAnchorConfirmations`: it must exceed the deepest reorg of the
 anchor chain you are willing to tolerate. The live deployment anchors to

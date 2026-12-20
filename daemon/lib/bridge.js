@@ -2276,10 +2276,10 @@ export class Bridge {
    *  (the burn block's anchor height); it advances only as Bitcoin advances,
    *  which is exactly the finality we want. Also requires the node's anchor
    *  status to be "ok" and, when the node reports it, the block to be
-   *  committee-certified (immediately final on the Sequentia axis).
+   *  final under the rule reported for its height.
    *
-   *  On a chain without Bitcoin anchoring (e.g. regtest) there is no anchor to
-   *  wait on, so it falls back to a Sequentia-confirmation count. */
+   *  An explicitly configured unanchored test chain can fall back to a
+   *  Sequentia-confirmation count for legacy headers. */
   async burnFinality(txid, blockhash) {
     const gt = await this.seq.call("gettransaction", { txid });
     // A reorged/conflicted burn shows <1 (often negative) confirmations: never
@@ -2305,11 +2305,31 @@ export class Bridge {
     }
     // A node that does not validate Bitcoin anchors cannot say how final
     // anything is. Only a chain configured as unanchored (a local test chain)
-    // falls back to Sequentia confirmations.
-    if (!anchor || anchor.validateanchor === false) {
-      if (!this.cfg.allowUnanchoredFinality) {
-        return { final: false, reason: "the node does not validate Bitcoin anchors", depth: null, need: null, kind: "bitcoin" };
+    // can fall back to Sequentia confirmations.
+    const anchored = anchor && anchor.validateanchor !== false;
+    if (!anchored && !this.cfg.allowUnanchoredFinality) {
+      return { final: false, reason: "the node does not validate Bitcoin anchors", depth: null, need: null, kind: "bitcoin" };
+    }
+    if (anchored && anchor.anchorstatus !== "ok") {
+      return { final: false, reason: `node anchor status is ${anchor.anchorstatus}`, depth: null, need: null, kind: "bitcoin" };
+    }
+
+    const hdr = await this.seq.call("getblockheader", {
+      blockhash: gt.blockhash,
+      verbose: true,
+    });
+    const need = this.cfg.btcAnchorConfirmations ?? 3;
+    if (hdr.posfinal != null) {
+      if (hdr.posfinal !== true || hdr.anchorstatus !== "standing" ||
+          hdr.unresolvedconflict !== false || hdr.chain_operational !== true ||
+          !Number.isSafeInteger(hdr.anchordepth) || hdr.anchordepth < 1) {
+        return { final: false, reason: "burn block lacks operational, conflict-free finality with positive anchor depth", depth: 0, need, kind: "bitcoin" };
       }
+      if (!anchored) {
+        return { final: false, reason: "the node does not validate Bitcoin anchors", depth: null, need, kind: "bitcoin" };
+      }
+    }
+    if (!anchored) {
       const need = this.cfg.seqConfirmations ?? 6;
       return {
         final: gt.confirmations >= need,
@@ -2319,21 +2339,14 @@ export class Bridge {
         kind: "sequentia",
       };
     }
-    if (anchor.anchorstatus !== "ok") {
-      return { final: false, reason: `node anchor status is ${anchor.anchorstatus}`, depth: null, need: null, kind: "bitcoin" };
-    }
-
-    const hdr = await this.seq.call("getblockheader", {
-      blockhash: gt.blockhash,
-      verbose: true,
-    });
-    // poscertified is feature-detected: enforce it only when the node reports it
-    // (null on nodes/chains that predate committee certification).
-    const need = this.cfg.btcAnchorConfirmations ?? 3;
-    if (hdr.poscertified === false) {
+    // poscertified is feature-detected for legacy headers (null on chains
+    // that predate committee certification).
+    if (hdr.posfinal == null && hdr.poscertified === false) {
       return { final: false, reason: "burn block not yet committee-certified", depth: 0, need, kind: "bitcoin" };
     }
-    const depth = Number(anchor.anchorheight) - Number(hdr.anchorheight);
+    const heightDepth = Number(anchor.anchorheight) - Number(hdr.anchorheight);
+    const depth = hdr.anchordepth == null ? heightDepth
+      : Number.isSafeInteger(hdr.anchordepth) ? Math.min(heightDepth, hdr.anchordepth) : -1;
     return {
       final: depth >= need,
       reason: `${depth}/${need} Bitcoin-anchor confirmations`,
