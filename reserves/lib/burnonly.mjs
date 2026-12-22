@@ -11,22 +11,44 @@
 // are in blocks at or below H. What is deducted is the smaller of the units
 // live at H and those mints less those burns, as everywhere else.
 
-import { nodeReader, checkBurnOnly, BURN_SCRIPT } from "../../daemon/lib/burnonly.js";
+import {
+  nodeReader,
+  checkBurnOnly,
+  verifyBurnOnlyTreeAsync,
+  isTreeNotFoundError,
+  BURN_SCRIPT,
+} from "../../daemon/lib/burnonly.js";
 
 export { operatorClient, Trees, nodeReader } from "../../daemon/lib/burnonly.js";
 
 /** The burn-only batches of `assetId` the operator's rounds made: for each
- *  round it lists a mint of, each of its outputs of the asset that has a
- *  published burn-only tree in the asset. */
+ *  round it lists a mint of, each of its outputs of the asset whose published
+ *  tree reconstructs locally as a burn-only batch matching the on-chain output. */
 export async function batchesOf({ assetId, report, trees, reader }) {
   const out = [];
+  const seenRounds = new Set();
+  const normAsset = String(assetId).toLowerCase();
   for (const m of report?.mints ?? []) {
-    const tx = await reader.tx(m.txid);
+    const roundId = typeof m?.txid === "string" ? m.txid.toLowerCase() : null;
+    if (!roundId || seenRounds.has(roundId)) continue;
+    seenRounds.add(roundId);
+    const tx = await reader.tx(roundId);
     if (!tx?.inChain) continue;
     for (const o of tx.vout) {
-      if (o.asset !== assetId || o.script === BURN_SCRIPT) continue;
-      const t = await trees.get(m.txid, o.n).catch(() => null);
-      if (t?.burn === true && t.asset === assetId && (t.nodes ?? []).length) out.push({ round: m.txid, vout: o.n, tree: t });
+      if (String(o.asset ?? "").toLowerCase() !== normAsset || o.script === BURN_SCRIPT) continue;
+      const t = await trees.get(roundId, o.n).catch((err) => {
+        if (!isTreeNotFoundError(err)) throw err;
+        return null;
+      });
+      if (!t) continue;
+      try {
+        const built = await verifyBurnOnlyTreeAsync(t, normAsset, roundId, o.n);
+        if (String(o.script ?? "").toLowerCase() === built.top.script_pubkey && o.value === built.top.value) {
+          out.push({ round: roundId, vout: o.n, tree: t, built });
+        }
+      } catch {
+        // Unverified tree: never counted as a burn-only batch.
+      }
     }
   }
   return out;
@@ -36,21 +58,34 @@ export async function batchesOf({ assetId, report, trees, reader }) {
  *  level?, index? }, or null when it is in none. */
 export async function placeIn(batches, prev, vout, reader) {
   const o = prev.vout[vout];
+  const oScript = String(o?.script ?? "").toLowerCase();
+  const prevId = String(prev.txid ?? "").toLowerCase();
   for (const b of batches) {
-    const levels = b.tree.nodes;
-    if (prev.txid === b.round && vout === b.vout) return { kind: "batch", round: `${b.round}:${b.vout}` };
+    const levels = b.built.levels;
+    if (prevId === b.round && vout === b.vout && oScript === b.built.top.script_pubkey && o.value === b.built.top.value) {
+      return { kind: "batch", round: `${b.round}:${b.vout}` };
+    }
     for (let l = 0; l < levels.length; l++) {
-      const i = levels[l].findIndex((n) => n.script_pubkey === o.script);
+      const i = levels[l].findIndex((n) => n.script_pubkey === oScript && n.value === o.value);
       if (i >= 0) return { kind: "node", round: `${b.round}:${b.vout}`, level: l, index: i };
     }
   }
-  // An entry: made by a transaction that spends a lowest node of a batch.
+  // An entry: made by a transaction that spends a lowest node of a batch, and
+  // matching the exact reconstructed entry script and value covered by it.
   for (const i of prev.vin) {
-    let script = i.prevoutScript ?? null;
-    if (!script && i.txid) script = (await reader.tx(i.txid))?.vout?.[i.vout]?.script ?? null;
+    let script = i.prevoutScript ? String(i.prevoutScript).toLowerCase() : null;
+    if (!script && i.txid) script = String((await reader.tx(i.txid))?.vout?.[i.vout]?.script ?? "").toLowerCase() || null;
     if (!script) continue;
     for (const b of batches) {
-      if ((b.tree.nodes[0] ?? []).some((n) => n.script_pubkey === script)) return { kind: "entry", round: `${b.round}:${b.vout}`, level: -1 };
+      for (const lowest of b.built.levels[0] ?? []) {
+        if (lowest.script_pubkey !== script) continue;
+        for (let idx = lowest.children[0]; idx < lowest.children[1]; idx++) {
+          const entry = b.built.entries[idx];
+          if (entry && entry.script_pubkey === oScript && entry.value === o.value) {
+            return { kind: "entry", round: `${b.round}:${b.vout}`, level: -1, index: idx };
+          }
+        }
+      }
     }
   }
   return null;
@@ -69,6 +104,9 @@ export async function placeIn(batches, prev, vout, reader) {
 export async function burnOnlyAtHeight({ rpc, assetId, report, trees, height }) {
   const reader = nodeReader(rpc);
   const check = await checkBurnOnly({ assetId, report, trees, reader, atOrBelow: height });
+  if (check.hasTransientError) {
+    throw new Error(check.transientError ?? "burn-only tree verification temporarily unavailable");
+  }
   const outputs = check.outputs.filter((o) => o.ok).map((o) => ({ outpoint: o.outpoint, value: o.value, kind: o.kind, round: o.round, height: o.height }));
   let live = check.liveAtoms;
   const batches = await batchesOf({ assetId, report, trees, reader });

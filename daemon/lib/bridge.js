@@ -219,7 +219,7 @@ export class Bridge {
     const value = await checkBurnOnly({ assetId, report, trees: io.trees, reader });
     value.operator = io.url;
     value.limiterUnavailable = report.limiter_unavailable ?? null;
-    io.last = { at: Date.now(), value };
+    if (!value.hasTransientError) io.last = { at: Date.now(), value };
     return value;
   }
 
@@ -594,8 +594,10 @@ export class Bridge {
    *  number rather than report a wrong one. */
   async chainSupplyAtoms(assetId) {
     const issuances = await this.seq.call("listissuances", { asset: assetId });
+    const countedTxs = new Set();
     let atoms = 0n;
     for (const iss of issuances) {
+      countedTxs.add(String(iss.txid).toLowerCase());
       // Read the amount from the transaction itself rather than from
       // listissuances, whose `assetamount` is -1 both for a blinded issuance
       // AND for an explicit zero one (a token-only issuance, exactly what the
@@ -629,13 +631,32 @@ export class Bridge {
       const reader = nodeReader((method, params) => this.seq.node(method, params));
       for (const [txid, amount] of Object.entries(L.foreignMints)) {
         if (amount === null) throw new Error(`the foreign mint ${txid} hides its amount; supply is not knowable`);
-        if ((await reader.tx(txid))?.inChain) atoms += BigInt(amount);
+        if ((await reader.tx(txid))?.inChain) {
+          countedTxs.add(txid.toLowerCase());
+          atoms += BigInt(amount);
+        }
       }
     }
     // An issuer-operated asset is also minted in the operator's rounds and
-    // burned by its sweeps and claims; those the node confirms count.
+    // burned by its sweeps and claims; those the node confirms count. Rogue
+    // mints listed by the operator still exist in chain supply even though
+    // checkBurnOnly refuses to credit them as burn-only round mints.
     const bo = await this.burnOnly(assetId);
-    if (bo) return atoms - burned + bo.mintedAtoms - bo.burnedAtoms;
+    if (bo) {
+      if (bo.hasTransientError) {
+        throw new Error(bo.transientError ?? "burn-only tree verification temporarily unavailable");
+      }
+      let rogueAtoms = 0n;
+      for (const m of bo.rogueMints ?? []) {
+        if (countedTxs.has(String(m.txid).toLowerCase())) continue;
+        if (m.onChainAtoms === null || m.onChainAtoms === undefined) {
+          throw new Error(`the rogue mint ${m.txid} hides its amount; supply is not knowable`);
+        }
+        countedTxs.add(String(m.txid).toLowerCase());
+        rogueAtoms += BigInt(m.onChainAtoms);
+      }
+      return atoms - burned + bo.mintedAtoms + rogueAtoms - bo.burnedAtoms;
+    }
     return atoms - burned;
   }
 
@@ -1346,21 +1367,28 @@ export class Bridge {
   async operatorRoundMint(mapping, txid) {
     if (!this.issuerOps.has(mapping.assetId)) return null;
     let bo;
+    let transientErr = null;
     try {
       bo = await this.burnOnly(mapping.assetId, { fresh: true });
     } catch (e) {
-      bo = { mints: [], problems: [e.message] };
+      transientErr = e.message;
+      bo = { mints: [], problems: [e.message], hasTransientError: true };
     }
-    const listed = bo.mints.find((m) => m.txid === txid);
+    const normTxid = String(txid).toLowerCase();
+    const listed = bo.mints.find((m) => String(m.txid).toLowerCase() === normTxid);
     if (listed?.ok) {
       if (mapping.limiter.roundWait?.txid === txid) delete mapping.limiter.roundWait;
       return "round";
     }
-    if (listed && !listed.ok) return `the operator lists it, and ${listed.why}`;
+    if (listed?.rogue) return `the operator lists a rogue mint (${listed.why})`;
+    if (listed && !listed.ok && !listed.transient) return `the operator lists it, and ${listed.why}`;
     const w = (mapping.limiter.roundWait = mapping.limiter.roundWait?.txid === txid ? mapping.limiter.roundWait : { txid, since: Date.now() });
     if (Date.now() - w.since < (this.cfg.issuerMintGraceMs ?? 30 * 60_000)) {
       this.state.save();
       return "wait";
+    }
+    if (listed?.transient || transientErr) {
+      return `could not verify the operator's published round tree within the grace window: ${listed?.why ?? transientErr}`;
     }
     return "the asset's Arca operator does not list it among its rounds' mints";
   }
@@ -1910,6 +1938,7 @@ export class Bridge {
           domain: rec.destinationDomain ?? 5,
           burnTx: rec.releaseTxHash,
           ...(rec.solAddress ? { owner: rec.solAddress } : {}),
+          ...(rec.solMint ? { mint: rec.solMint } : {}),
           stage: "attesting",
         };
       }
@@ -1973,6 +2002,7 @@ export class Bridge {
     try {
       const receipt = await this.eth.sendAndWait(vault, method, args, (sent) => {
         rec.ethTx = sent;
+        rec.ethPayoutAttempted = true;
         this.state.save();
       });
       if (!receipt || receipt.status !== 1) return {}; // re-examined from the chain next tick
@@ -2150,11 +2180,26 @@ export class Bridge {
    *  Ethereum destination. Anything bridged that arrives there is redeemed. */
   async createRedeemIntent(ethAddress, destinationDomain = 0) {
     const checksummed = ethers.getAddress(ethAddress); // throws on invalid
-    const domain = Number(destinationDomain ?? 0);
+    let domain = 0;
+    if (destinationDomain !== undefined && destinationDomain !== null) {
+      if (
+        typeof destinationDomain === "boolean" ||
+        (typeof destinationDomain !== "number" && typeof destinationDomain !== "string") ||
+        String(destinationDomain).trim() === ""
+      ) {
+        throw Object.assign(new Error("invalid destinationDomain"), { badRequest: true });
+      }
+      domain = Number(destinationDomain);
+      if (!Number.isSafeInteger(domain) || domain < 0) {
+        throw Object.assign(new Error("invalid destinationDomain"), { badRequest: true });
+      }
+    }
     // Another CCTP chain as destination: USDC is paid out there instead of
     // on Ethereum. Only EVM chains take an 0x address.
-    if (domain !== 0 && !(this.cctp?.chain(domain) && this.cctp.c.enabled)) {
-      throw Object.assign(new Error("the bridge does not pay out on that chain"), { badRequest: true });
+    if (domain !== 0 && !(this.cctp?.c.enabled && this.cctp.evmChain(domain))) {
+      throw Object.assign(new Error("the bridge does not pay out to an Ethereum address on that chain"), {
+        badRequest: true,
+      });
     }
     // One redemption address per destination: asking again returns the same
     // one, so a user who comes back finds their redemption instead of a
@@ -2464,12 +2509,22 @@ export class Bridge {
           ? ethers.ZeroAddress
           : ethSrc?.token ?? mapping.token;
         const tag = `redemption ${rec.key}`;
+        const rawDomain = rec.destinationDomain;
+        const hasDestDomain = rawDomain !== undefined && rawDomain !== null && Number(rawDomain) !== 0;
+        if (hasDestDomain && !(this.cctp?.c.enabled && this.cctp.evmChain(rawDomain))) {
+          rec.status = "release_failed_manual";
+          rec.error = `refusing EVM redemption release to non-EVM or unsupported CCTP domain ${rawDomain}`;
+          this.state.save();
+          this.log(`${tag}: ${rec.error}`);
+          return;
+        }
         rec.releaseFromBlock ??= await this.eth.provider.getBlockNumber();
-        // USDC bound for another CCTP chain is burned by the vault for minting
-        // there; anything else (or a vault without CCTP) pays out on Ethereum,
-        // where the same 0x address is equally the recipient's.
+        // USDC bound for another EVM CCTP chain is burned by the vault for
+        // minting there; anything else (or a vault without CCTP) pays out on
+        // Ethereum, where the same 0x address is equally the recipient's.
+        const destDomain = hasDestDomain ? Number(rawDomain) : 0;
         const viaCctp =
-          rec.destinationDomain &&
+          destDomain > 0 &&
           (await this.eth.vaultVersion(vault)) >= 3 &&
           String(tokenAddr).toLowerCase() === String(await vault.cctpUsdc()).toLowerCase();
         // Recorded before sending, so a payout learned about later from the
@@ -2479,7 +2534,7 @@ export class Bridge {
           this.state.save();
         }
         const r = viaCctp
-          ? await this.payOut(rec, vault, [rec.amountUnits, rec.destinationDomain, ethers.zeroPadValue(rec.ethAddress, 32), id, 0n], "releaseCctp")
+          ? await this.payOut(rec, vault, [rec.amountUnits, destDomain, ethers.zeroPadValue(rec.ethAddress, 32), id, 0n], "releaseCctp")
           : await this.payOut(rec, vault, [tokenAddr, rec.ethAddress, rec.amountUnits, id]);
         if (r.halted) {
           rec.status = "halted";
@@ -2673,6 +2728,7 @@ export class Bridge {
         continue;
       }
       for (const ta of tokenAccounts) {
+        if (ta.address !== ataAddress(address, ta.mint, ta.tokenProgram)) continue;
         await this.scanSolDeposits(address, intent, {
           scanAddress: ta.address,
           mint: ta.mint,
@@ -2683,6 +2739,116 @@ export class Bridge {
     }
   }
 
+  /** Cumulative base units already credited (or queued to mint) on one
+   *  Solana deposit stream `(address, scanAddress)`. */
+  solStreamCreditedUnits(address, scanAddress, excludeDep = null) {
+    let total = 0n;
+    for (const d of Object.values(this.state.data.solDeposits ?? {})) {
+      if (d === excludeDep || d.address !== address) continue;
+      const dScan = d.scanAddress ?? d.address;
+      if (dScan !== scanAddress) continue;
+      const minted = Boolean(d.steps?.issueTxid || d.steps?.mintTxid);
+      if (!minted && d.status === "failed_manual") continue;
+      total += BigInt(d.amountUnits ?? d.lamports ?? 0);
+    }
+    return total;
+  }
+
+  /** True iff `(address, scanAddress)` has an unminted deposit held in
+   *  `failed_manual` awaiting operator review (sweeps pause on that stream so
+   *  held funds stay on the intent address). */
+  solStreamHasHeldDeposit(address, scanAddress) {
+    for (const d of Object.values(this.state.data.solDeposits ?? {})) {
+      if (d.retired || d.address !== address) continue;
+      if ((d.scanAddress ?? d.address) !== scanAddress) continue;
+      const minted = Boolean(d.steps?.issueTxid || d.steps?.mintTxid);
+      if (!minted && d.status === "failed_manual") return true;
+    }
+    return false;
+  }
+
+  /** Raw live finalized on-chain balance of `scanAddress` plus finalized
+   *  sweeps currently recorded on `intent` (excluding any pre-upgrade
+   *  overwritten-sweep baseline offset). Brackets pending sweeps so a sweep
+   *  finalizing between reads can neither overcount nor undercount. */
+  async solStreamRawBacking(address, intent, { scanAddress, mint, tokenProgram }) {
+    const prog = tokenProgram ?? TOKEN_PROGRAM;
+    const sweepMap = new Map();
+    for (const sw of intent?.sweepHistory?.[scanAddress] ?? []) {
+      if (sw?.signature) sweepMap.set(sw.signature, sw);
+    }
+    const latest = mint === "sol" ? intent?.sweep : intent?.sweeps?.[scanAddress];
+    if (latest?.signature && !sweepMap.has(latest.signature)) {
+      sweepMap.set(latest.signature, latest);
+    }
+    const sumSweeps = async () => {
+      let swept = 0n;
+      let hasPending = false;
+      for (const sw of sweepMap.values()) {
+        const fate = await this.solTransferFate(sw);
+        if (fate === "pending") {
+          hasPending = true;
+          continue;
+        }
+        if (fate !== "landed") continue;
+        if (sw.amountUnits === undefined) {
+          const recovered = await this.sol.sweptToTreasury(sw.signature, scanAddress, mint, prog);
+          sw.amountUnits = recovered.toString();
+          this.state.save();
+        }
+        swept += BigInt(sw.amountUnits);
+      }
+      return { swept, hasPending };
+    };
+    const readLive = () =>
+      mint === "sol" ? this.sol.balance(address) : this.sol.escrowBalance(address, mint, prog);
+    const first = await sumSweeps();
+    const live1 = await readLive();
+    if (!first.hasPending) return { backing: live1 + first.swept, live: live1, swept: first.swept };
+    const second = await sumSweeps();
+    if (second.swept === first.swept) return { backing: live1 + first.swept, live: live1, swept: first.swept };
+    const live2 = await readLive();
+    return { backing: live2 + second.swept, live: live2, swept: second.swept };
+  }
+
+  /** Initialize a one-time baseline offset for pre-upgrade intents whose
+   *  earlier sweeps were overwritten before `sweepHistory` existed, so
+   *  returning users' post-upgrade deposits are compared cleanly against live
+   *  balance + post-baseline sweeps without counting overwritten legacy sweeps
+   *  as a deficit. */
+  async ensureSolStreamBaseline(address, intent, { scanAddress, mint, tokenProgram, unseenInboundUnits = 0n, excludeDep = null }) {
+    if (intent?.backingBaselines?.[scanAddress]) return;
+    const existingCredited = this.solStreamCreditedUnits(address, scanAddress, excludeDep);
+    const hasFullHistory = Array.isArray(intent?.sweepHistory?.[scanAddress]);
+    const latest = mint === "sol" ? intent?.sweep : intent?.sweeps?.[scanAddress];
+    if (existingCredited === 0n || hasFullHistory || !latest?.signature) {
+      (intent.backingBaselines ??= {})[scanAddress] = { legacySweptUnits: "0" };
+      this.state.save();
+      return;
+    }
+    const { live, swept } = await this.solStreamRawBacking(address, intent, { scanAddress, mint, tokenProgram });
+    const unsweptExisting = live > unseenInboundUnits ? live - unseenInboundUnits : 0n;
+    const totalPreUpgradeSwept = existingCredited > unsweptExisting ? existingCredited - unsweptExisting : 0n;
+    const legacySwept = totalPreUpgradeSwept > swept ? totalPreUpgradeSwept - swept : 0n;
+    (intent.backingBaselines ??= {})[scanAddress] = { legacySweptUnits: legacySwept.toString() };
+    this.state.save();
+  }
+
+  /** Live finalized on-chain balance of `scanAddress` plus finalized bridge
+   *  sweeps recorded for it (and any migrated pre-upgrade sweep baseline). */
+  async solStreamBacking(address, intent, { scanAddress, mint, tokenProgram, unseenInboundUnits = 0n, excludeDep = null }) {
+    await this.ensureSolStreamBaseline(address, intent, {
+      scanAddress,
+      mint,
+      tokenProgram,
+      unseenInboundUnits,
+      excludeDep,
+    });
+    const { backing } = await this.solStreamRawBacking(address, intent, { scanAddress, mint, tokenProgram });
+    const legacyOffset = BigInt(intent?.backingBaselines?.[scanAddress]?.legacySweptUnits ?? "0");
+    return backing + legacyOffset;
+  }
+
   /** Scan one signature stream for new inbound transfers and mint them.
    *  Cursor and seen bookkeeping are per stream; deposits are keyed by
    *  (signature, stream) since one transaction can touch several streams.
@@ -2691,6 +2857,9 @@ export class Bridge {
    *  with no gaps, so a burst of traffic can never push a deposit out of the
    *  scan window. */
   async scanSolDeposits(address, intent, { scanAddress, mint, decimals, tokenProgram }) {
+    const expectedScanAddress =
+      mint === "sol" ? address : ataAddress(address, mint, tokenProgram ?? TOKEN_PROGRAM);
+    if (scanAddress !== expectedScanAddress) return;
     const s = this.state.data;
     intent.scans ??= {};
     // Pre-SPL records kept the native cursor directly on the intent; migrate.
@@ -2712,15 +2881,21 @@ export class Bridge {
       this.log(`sol intent ${address}: scan of ${scanAddress} truncated at ${scan.sigs.length}; continuing next tick`);
     }
     let gaps = false;
+    const inbound = [];
     for (const si of [...scan.sigs].reverse()) { // oldest first
       if (cursor.seen.includes(si.signature)) continue;
+      if (s.solDeposits[`${si.signature}:${scanAddress}`]) {
+        cursor.seen.push(si.signature);
+        this.state.save();
+        continue;
+      }
       let units = 0n;
       if (!si.err) {
         try {
           units =
             mint === "sol"
               ? await this.sol.receivedLamports(si.signature, scanAddress)
-              : await this.sol.receivedTokenAmount(si.signature, scanAddress);
+              : await this.sol.receivedTokenAmount(si.signature, scanAddress, address);
         } catch (e) {
           // Not marked seen: retried on the next scan pass.
           this.log(`sol intent ${address}: tx ${si.signature} fetch failed: ${e.message}`);
@@ -2728,9 +2903,75 @@ export class Bridge {
           continue;
         }
       }
-      cursor.seen.push(si.signature);
       if (units === 0n) {
+        cursor.seen.push(si.signature);
         this.state.save(); // a sweep of ours, or a failed tx: remember and skip
+        continue;
+      }
+      inbound.push({ si, units });
+    }
+
+    const totalUnseenUnits = inbound.reduce((acc, x) => acc + x.units, 0n);
+    if (inbound.length > 0 && !intent.backingBaselines?.[scanAddress]) {
+      const needsLegacyBaseline =
+        !Array.isArray(intent.sweepHistory?.[scanAddress]) && this.solStreamCreditedUnits(address, scanAddress) > 0n;
+      if (needsLegacyBaseline && (gaps || !scan.complete)) {
+        this.log(`sol intent ${address}: deferring baseline of ${scanAddress} until signature scan is complete`);
+        return;
+      }
+      try {
+        await this.ensureSolStreamBaseline(address, intent, {
+          scanAddress,
+          mint,
+          tokenProgram,
+          unseenInboundUnits: totalUnseenUnits,
+        });
+      } catch (e) {
+        this.log(`sol intent ${address}: baseline balance check of ${scanAddress} failed: ${e.message}`);
+        return;
+      }
+    }
+
+    for (const { si, units } of inbound) {
+      let backing;
+      try {
+        backing = await this.solStreamBacking(address, intent, {
+          scanAddress,
+          mint,
+          tokenProgram,
+          unseenInboundUnits: units,
+        });
+      } catch (e) {
+        this.log(`sol intent ${address}: live balance check of ${scanAddress} failed: ${e.message}`);
+        gaps = true;
+        continue;
+      }
+      const credited = this.solStreamCreditedUnits(address, scanAddress);
+      const available = backing > credited ? backing - credited : 0n;
+      cursor.seen.push(si.signature);
+      if (available < units) {
+        // Never silently drop a deposit without creating a persisted record,
+        // and hold sweeps on this stream until an operator resolves it.
+        const heldDep = {
+          sig: si.signature,
+          tag: `sol deposit ${si.signature.slice(0, 8)}`,
+          address,
+          scanAddress,
+          mint,
+          decimals,
+          ...(tokenProgram ? { tokenProgram } : {}),
+          seqAddress: intent.seqAddress,
+          amountUnits: units.toString(),
+          observedUnits: units.toString(),
+          availableUnits: available.toString(),
+          status: "failed_manual",
+          error: `deposit (${units} units) exceeds verified live balance plus recorded sweeps (${available} units available)`,
+          steps: {},
+          createdAt: new Date().toISOString(),
+        };
+        s.solDeposits[`${si.signature}:${scanAddress}`] = heldDep;
+        this.state.save();
+        this.log(`${heldDep.tag}: ${heldDep.error}; held for operator review`);
         continue;
       }
       const dep = {
@@ -2793,6 +3034,33 @@ export class Bridge {
       return;
     }
     const minted = Boolean(dep.steps.issueTxid || dep.steps.mintTxid);
+    const prog = dep.tokenProgram ?? existingSrc?.tokenProgram ?? meta.tokenProgram ?? TOKEN_PROGRAM;
+    if (!minted && !isNative && dep.scanAddress && dep.scanAddress !== ataAddress(dep.address, dep.mint, prog)) {
+      dep.status = "failed_manual";
+      dep.error = "deposit token account is not the canonical associated token account";
+      this.state.save();
+      this.log(`${dep.tag ?? "sol deposit"}: ${dep.error}; parked`);
+      return;
+    }
+    const intent = s.solWrapIntents?.[dep.address];
+    if (!minted && intent) {
+      const scanAddr = dep.scanAddress ?? (isNative ? dep.address : ataAddress(dep.address, dep.mint, prog));
+      const backing = await this.solStreamBacking(dep.address, intent, {
+        scanAddress: scanAddr,
+        mint: isNative ? "sol" : dep.mint,
+        tokenProgram: prog,
+        unseenInboundUnits: units,
+        excludeDep: dep,
+      });
+      const prior = this.solStreamCreditedUnits(dep.address, scanAddr, dep);
+      if (prior + units > backing) {
+        dep.status = "failed_manual";
+        dep.error = "deposit exceeds live on-chain balance plus recorded sweeps";
+        this.state.save();
+        this.log(`${dep.tag ?? "sol deposit"}: ${dep.error} (${prior} + ${units} > ${backing}); parked`);
+        return;
+      }
+    }
     const already = existing && !minted ? BigInt(existing.mintedSats) : 0n;
     if (!minted && already + sats > SEQ_MAX_SATS) {
       dep.status = "failed_manual";
@@ -2881,6 +3149,7 @@ export class Bridge {
         this.log(`sol intent ${address}: token sweep scan failed: ${e.message}`);
       }
       for (const ta of tokenAccounts) {
+        if (ta.address !== ataAddress(address, ta.mint, ta.tokenProgram)) continue;
         try {
           await this.sweepTokenAccount(address, intent, ta, chainLabel);
         } catch (e) {
@@ -2890,7 +3159,20 @@ export class Bridge {
     }
   }
 
+  recordSolSweep(intent, scanAddress, entry) {
+    const history = ((intent.sweepHistory ??= {})[scanAddress] ??= []);
+    if (!history.some((x) => x.signature === entry.signature)) history.push(entry);
+  }
+
   async sweepNativeIntent(address, intent) {
+    if (this.solStreamHasHeldDeposit(address, address)) return;
+    if (
+      !intent.backingBaselines?.[address] &&
+      !Array.isArray(intent.sweepHistory?.[address]) &&
+      this.solStreamCreditedUnits(address, address) > 0n
+    ) {
+      return; // let scanSolDeposits establish the pre-upgrade sweep baseline before sweeping new inbound funds
+    }
     const bal = await this.sol.balance(address);
     // A sweep carries two signatures (treasury + intent) at 5000 lamports
     // each; leave balances that are not clearly worth the 10,000 fee.
@@ -2899,6 +3181,8 @@ export class Bridge {
     // balance was re-read above, so a landed sweep leaves nothing to take
     // and a false 'expired' costs at most one duplicate fee, never funds).
     if (intent.sweep && (await this.solTransferFate(intent.sweep)) === "pending") return;
+    await this.ensureSolStreamBaseline(address, intent, { scanAddress: address, mint: "sol" });
+    if (intent.sweep?.signature) this.recordSolSweep(intent, address, intent.sweep);
     const bh = await this.sol.latestBlockhash();
     const kp = this.sol.depositKeypair(intent.index);
     const { tx, signature } = transferTx({
@@ -2908,7 +3192,9 @@ export class Bridge {
       lamports: bal,
       recentBlockhash: bh.blockhash,
     });
-    intent.sweep = { signature, lastValidBlockHeight: bh.lastValidBlockHeight };
+    const entry = { signature, lastValidBlockHeight: bh.lastValidBlockHeight, amountUnits: bal.toString() };
+    intent.sweep = entry;
+    this.recordSolSweep(intent, address, entry);
     this.state.save();
     await this.sol.send(tx);
     this.log(`sol intent ${address}: sweeping ${bal} lamports to the treasury (${signature})`);
@@ -2916,10 +3202,25 @@ export class Bridge {
 
   async sweepTokenAccount(address, intent, ta, chainLabel) {
     if (ta.amount === 0n) return;
+    if (ta.address !== ataAddress(address, ta.mint, ta.tokenProgram)) return;
+    if (this.solStreamHasHeldDeposit(address, ta.address)) return;
+    if (
+      !intent.backingBaselines?.[ta.address] &&
+      !Array.isArray(intent.sweepHistory?.[ta.address]) &&
+      this.solStreamCreditedUnits(address, ta.address) > 0n
+    ) {
+      return; // let scanSolDeposits establish the pre-upgrade sweep baseline before sweeping new inbound funds
+    }
     if (!this.mappingFor(`${chainLabel}:${ta.mint}`)) return; // unbridged mint
     intent.sweeps ??= {};
     const prev = intent.sweeps[ta.address];
     if (prev && (await this.solTransferFate(prev)) === "pending") return;
+    await this.ensureSolStreamBaseline(address, intent, {
+      scanAddress: ta.address,
+      mint: ta.mint,
+      tokenProgram: ta.tokenProgram,
+    });
+    if (prev?.signature) this.recordSolSweep(intent, ta.address, prev);
     // The treasury pays two signatures and, on the first sweep of a mint, rent
     // for its own associated token account; wait rather than bounce on chain.
     const treasuryBal = await this.sol.balance(this.sol.treasury.address);
@@ -2954,21 +3255,188 @@ export class Bridge {
         }),
       ],
     });
-    intent.sweeps[ta.address] = { signature, lastValidBlockHeight: bh.lastValidBlockHeight };
+    const entry = { signature, lastValidBlockHeight: bh.lastValidBlockHeight, amountUnits: ta.amount.toString() };
+    intent.sweeps[ta.address] = entry;
+    this.recordSolSweep(intent, ta.address, entry);
     this.state.save();
     await this.sol.send(tx);
     this.log(`sol intent ${address}: sweeping ${ta.amount} of ${ta.mint} to the treasury (${signature})`);
   }
 
+  /** Available base units of Solana source `src` in the live Solana treasury,
+   *  net of fee/rent reserve and non-CCTP redemptions already in flight. */
+  async solAvailableTreasuryUnits(src, { treasuryLamports = null } = {}) {
+    if (!this.sol) return 0n;
+    const treasuryAddr = this.sol.treasury.address;
+    const lamports = treasuryLamports !== null ? treasuryLamports : await this.sol.balance(treasuryAddr);
+    let held = 0n;
+    if (src.token === "sol") {
+      const reserve = FEE_LAMPORTS + RENT_EXEMPT_MIN_LAMPORTS;
+      held = lamports > reserve ? lamports - reserve : 0n;
+    } else if (lamports >= FEE_LAMPORTS + TOKEN_ACCOUNT_RENT_LAMPORTS + RENT_EXEMPT_MIN_LAMPORTS) {
+      held = await this.sol.escrowBalance(treasuryAddr, src.token, src.tokenProgram ?? TOKEN_PROGRAM);
+    }
+    if (src.escrowedUnits !== undefined) {
+      const ledger = BigInt(src.escrowedUnits);
+      if (ledger < held) held = ledger;
+    }
+    let inFlight = 0n;
+    for (const r of Object.values(this.state.data.solRedemptions ?? {})) {
+      if (r.tokenKey === src.tokenKey && !r.viaCctp && ["awaiting_finality", "new", "releasing"].includes(r.status)) {
+        inFlight += BigInt(r.amountUnits ?? r.lamports ?? "0");
+      }
+    }
+    return held > inFlight ? held - inFlight : 0n;
+  }
+
+  /** True iff `units` of unified `mapping` can be paid to Solana out of the
+   *  Ethereum vault via CCTP AND relayed onto Solana via MessageTransmitter. */
+  async canPaySolViaCctp(mapping, src, units) {
+    if (!mapping?.unified || !this.cctp?.c.enabled) return false;
+    if (!(await this.cctp.canRelayToSolana(src?.token))) return false;
+    const ethSrc = sourceForChain(mapping, this.cfg.ethChainId);
+    if (!ethSrc?.vault || BigInt(ethSrc.escrowedUnits ?? "0") < units) return false;
+    const ethVault = this.eth.vaultFor(ethSrc.vault);
+    if ((await this.eth.vaultVersion(ethVault)) < 3) return false;
+    return String(await ethVault.cctpUsdc()).toLowerCase() === String(ethSrc.token).toLowerCase();
+  }
+
   /** Create an unwrap intent: a fresh Sequentia address bound to a Solana
    *  destination. SOL.s arriving there is released as SOL from the treasury. */
-  async createSolRedeemIntent(solAddress) {
+  async createSolRedeemIntent(solAddress, opts = {}) {
     if (!isSolAddress(solAddress)) {
       throw Object.assign(new Error("invalid Solana address"), { badRequest: true });
+    }
+    if (!this.sol) {
+      throw Object.assign(new Error("the Solana bridge is not configured"), { unavailable: true, status: 503 });
     }
     for (const [addr, it] of Object.entries(this.state.data.solRedeemIntents)) {
       if (it.solAddress === solAddress) return addr;
     }
+    await this.sol.ensureCluster();
+    const chainLabel = this.cfg.solChainLabel ?? "solana-devnet";
+    const solMappings = Object.values(this.state.data.mappings ?? {})
+      .filter((m) => !m.retired && sourceForChain(m, chainLabel))
+      .map((m) => ({ mapping: m, src: sourceForChain(m, chainLabel) }));
+
+    const hasAssetSelector = Boolean(opts?.assetId || opts?.mint || opts?.token || opts?.symbol || opts?.ticker);
+    const hasUnitsField = opts?.amountUnits !== undefined || opts?.lamports !== undefined;
+    const hasAtomsField = opts?.sats !== undefined || opts?.atoms !== undefined;
+    const hasDecimalAmount = opts?.amount !== undefined;
+    const hasAmount = hasUnitsField || hasAtomsField || hasDecimalAmount;
+
+    if (hasAssetSelector || hasAmount) {
+      let target = null;
+      if (hasAssetSelector) {
+        const wantMint = opts.mint ?? opts.token;
+        const wantSym = opts.symbol ? String(opts.symbol).toUpperCase() : null;
+        const wantTicker = opts.ticker ? String(opts.ticker).toUpperCase() : null;
+        target =
+          solMappings.find(
+            ({ mapping, src }) =>
+              (opts.assetId && mapping.assetId === String(opts.assetId)) ||
+              (wantMint && src.token === String(wantMint)) ||
+              (wantSym && String(mapping.symbol ?? "").toUpperCase() === wantSym) ||
+              (wantTicker && String(mapping.contract?.ticker ?? "").toUpperCase() === wantTicker)
+          ) ?? null;
+        if (!target) {
+          throw Object.assign(new Error("asset is not Solana-bridged"), { badRequest: true });
+        }
+      } else if (opts?.lamports !== undefined) {
+        target = solMappings.find(({ src }) => src.token === "sol") ?? null;
+      } else if (solMappings.length === 1) {
+        target = solMappings[0];
+      } else {
+        const unified = solMappings.filter(({ mapping }) => mapping.unified);
+        if (unified.length === 1) target = unified[0];
+      }
+      if (!target) {
+        if (solMappings.length === 0) {
+          throw Object.assign(new Error("no Solana-bridged asset liquidity is available"), {
+            unavailable: true,
+            status: 503,
+          });
+        }
+        throw Object.assign(
+          new Error("assetId or mint is required when checking unwrap liquidity across multiple Solana-bridged assets"),
+          { badRequest: true }
+        );
+      }
+
+      const parsePositiveUint = (v, label) => {
+        if (typeof v === "boolean" || (typeof v !== "number" && typeof v !== "string") || !/^\d+$/.test(String(v).trim())) {
+          throw Object.assign(new Error(`invalid ${label}`), { badRequest: true });
+        }
+        const n = BigInt(String(v).trim());
+        if (n <= 0n) throw Object.assign(new Error(`${label} must be positive`), { badRequest: true });
+        return n;
+      };
+      let requestedUnits = 1n;
+      if (hasUnitsField) {
+        requestedUnits = parsePositiveUint(opts.amountUnits ?? opts.lamports, "amountUnits");
+      } else if (hasAtomsField) {
+        const atoms = parsePositiveUint(opts.sats ?? opts.atoms, "sats");
+        requestedUnits = atomsToUnits(atoms, target.src.decimals, target.mapping.precision);
+        if (requestedUnits <= 0n) {
+          throw Object.assign(new Error("unwrap amount is too small to represent on Solana"), { badRequest: true });
+        }
+      } else if (hasDecimalAmount) {
+        let parsed;
+        try {
+          parsed = ethers.parseUnits(String(opts.amount).trim(), target.src.decimals);
+        } catch {
+          throw Object.assign(new Error("invalid amount"), { badRequest: true });
+        }
+        if (parsed <= 0n) throw Object.assign(new Error("amount must be positive"), { badRequest: true });
+        requestedUnits = parsed;
+      }
+
+      const available = await this.solAvailableTreasuryUnits(target.src);
+      if (requestedUnits > available && !(await this.canPaySolViaCctp(target.mapping, target.src, requestedUnits))) {
+        throw Object.assign(
+          new Error(
+            `unwrap amount (${requestedUnits} units of ${target.mapping.symbol}) exceeds live Solana treasury liquidity (${available} units) and no Solana CCTP receiveMessage relay is available`
+          ),
+          { unavailable: true, status: 503 }
+        );
+      }
+    } else {
+      const epoch = this.escrowEpoch ?? 0;
+      const cacheMs = this.cfg.solUnwrapLiquidityCacheMs ?? 3_000;
+      const cached = this._solUnwrapPlayableCache;
+      if (cached && cached.epoch === epoch && Date.now() - cached.at < cacheMs) {
+        if (!cached.ok) {
+          throw Object.assign(new Error(cached.error), { unavailable: true, status: 503 });
+        }
+      } else {
+        const treasuryLamports = await this.sol.balance(this.sol.treasury.address);
+        if (treasuryLamports < FEE_LAMPORTS + RENT_EXEMPT_MIN_LAMPORTS) {
+          const error = "Solana treasury lacks lamports to fund unwrap releases";
+          this._solUnwrapPlayableCache = { at: Date.now(), epoch, ok: false, error };
+          throw Object.assign(new Error(error), { unavailable: true, status: 503 });
+        }
+        if (solMappings.length > 0) {
+          let anyPlayable = false;
+          for (const { mapping, src } of solMappings) {
+            if (
+              (await this.solAvailableTreasuryUnits(src, { treasuryLamports })) > 0n ||
+              (await this.canPaySolViaCctp(mapping, src, 1n))
+            ) {
+              anyPlayable = true;
+              break;
+            }
+          }
+          if (!anyPlayable) {
+            const error =
+              "live Solana treasury liquidity is exhausted and no Solana CCTP receiveMessage relay is available";
+            this._solUnwrapPlayableCache = { at: Date.now(), epoch, ok: false, error };
+            throw Object.assign(new Error(error), { unavailable: true, status: 503 });
+          }
+        }
+        this._solUnwrapPlayableCache = { at: Date.now(), epoch, ok: true, error: null };
+      }
+    }
+
     const seqAddress = await this.seq.call("getnewaddress", { label: "compages-sol-redeem" });
     this.state.data.solRedeemIntents[seqAddress] = {
       solAddress,
@@ -3036,19 +3504,13 @@ export class Bridge {
     if (escrowed !== null && escrowed < units && !rec.viaCctp) {
       // The Solana float is short. A unified stablecoin's escrow lives in the
       // Ethereum vault, which can pay the user on Solana directly through
-      // CCTP; the daemon then relays the mint on Solana.
+      // CCTP only when a live Solana MessageTransmitter relay is available.
       const ethSrc = sourceForChain(mapping, this.cfg.ethChainId);
-      const ethVault = ethSrc?.vault ? this.eth.vaultFor(ethSrc.vault) : null;
-      const canCctp =
-        mapping.unified &&
-        this.cctp?.c.enabled &&
-        ethSrc &&
-        BigInt(ethSrc.escrowedUnits ?? "0") >= units &&
-        ethVault &&
-        (await this.eth.vaultVersion(ethVault)) >= 3 &&
-        String(await ethVault.cctpUsdc()).toLowerCase() === String(ethSrc.token).toLowerCase();
+      const canCctp = ethSrc && (await this.canPaySolViaCctp(mapping, src, units));
       if (!canCctp) {
         rec.status = "awaiting_liquidity";
+        rec.waiting =
+          "Solana treasury liquidity is insufficient and no Solana CCTP receiveMessage relay is available";
         this.state.save();
         this.log(
           `sol redemption ${rec.key}: ${src.tokenKey} escrow holds ${escrowed}, needs ${units}; awaiting rebalance`
@@ -3265,6 +3727,25 @@ export class Bridge {
       } else if (rec.status === "releasing" && (await this.settleSentTx(rec, tag)) === "wait") {
         return; // a send is still pending; replaced if stuck, never re-sent beside it
       } else {
+        const hadPriorEthAttempt = Boolean(
+          rec.ethPayoutAttempted ||
+            rec.ethTx ||
+            rec.releaseFromBlock !== undefined ||
+            rec.releaseTxHash ||
+            rec.queuedBlock !== undefined ||
+            rec.status !== "new"
+        );
+        if (!hadPriorEthAttempt && !(await this.cctp?.canRelayToSolana(rec.solMint))) {
+          delete rec.viaCctp;
+          delete rec.payTokenKey;
+          delete rec.payVault;
+          rec.status = "awaiting_liquidity";
+          rec.waiting =
+            "Solana treasury liquidity is insufficient and no Solana CCTP receiveMessage relay is available";
+          this.state.save();
+          this.log(`${tag}: ${rec.waiting}; refusing CCTP burn`);
+          return;
+        }
         const fin = await this.burnFinality(rec.txid);
         if (!fin.final) {
           rec.finality = fin.reason;
@@ -3272,6 +3753,14 @@ export class Bridge {
           this.state.save();
           return;
         }
+        const halted = rec.assetId ? this.haltedReason(rec.assetId, "release") : null;
+        if (halted) {
+          rec.waiting = halted;
+          rec.status = "halted";
+          this.state.save();
+          return;
+        }
+        rec.ethPayoutAttempted = true;
         rec.status = "releasing";
         rec.releaseFromBlock ??= await this.eth.provider.getBlockNumber();
         this.state.save();
@@ -3578,7 +4067,18 @@ export class Bridge {
       // is the smaller of those and what the operator's rounds minted less
       // what it burned (burnonly.js): every unit issued outside a deposit
       // must be a listed round's, and every unit outside the batches backed.
-      const bo = await this.burnOnly(m.assetId).catch(() => null);
+      let bo = null;
+      if (this.issuerOps.has(m.assetId)) {
+        try {
+          bo = await this.burnOnly(m.assetId);
+          if (bo?.hasTransientError) {
+            throw new Error(bo.transientError ?? "burn-only tree verification temporarily unavailable");
+          }
+        } catch (e) {
+          report[key] = { error: e.message };
+          continue;
+        }
+      }
       if (bo) {
         supply -= bo.deductAtoms;
         row.underBurnOnlySweeps = bo.liveAtoms.toString();

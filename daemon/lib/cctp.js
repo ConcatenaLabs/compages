@@ -25,7 +25,17 @@
 // never reads as a shortfall.
 
 import { ethers } from "ethers";
-import { buildTx, ataAddress, ataCreateIdempotent, b58encode, b58decode, TOKEN_PROGRAM } from "./sol.js";
+import {
+  buildTx,
+  ataAddress,
+  ataCreateIdempotent,
+  b58encode,
+  b58decode,
+  TOKEN_PROGRAM,
+  FEE_LAMPORTS,
+  RENT_EXEMPT_MIN_LAMPORTS,
+  TOKEN_ACCOUNT_RENT_LAMPORTS,
+} from "./sol.js";
 import { unitsToAtoms } from "./eth.js";
 import {
   depositForBurnWithHookIx,
@@ -41,6 +51,8 @@ import {
   irisMessages,
   parseMessageV2,
   parseBurnBodyV2,
+  cctpPdas,
+  MESSAGE_TRANSMITTER_V2,
   DOMAIN,
   FINALITY,
   IRIS_SANDBOX,
@@ -62,6 +74,22 @@ export const CCTP_TESTNET_CHAINS = [
 ];
 export const CCTP_EVM_TOKEN_MESSENGER = "0x8FE6B999Dc680CcFDD5Bf7EB0974218be2542DAA";
 export const CCTP_EVM_MESSAGE_TRANSMITTER = "0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275";
+
+// Circle CCTP domains whose recipient format is not a 20-byte EVM address
+// (Noble=4, Solana=5, Sui=8, Aptos=9, Starknet=25; plus any non-EVM config).
+export const NON_EVM_CCTP_DOMAINS = new Set([4, 5, 8, 9, 25]);
+
+/** True iff `ch` is a configured EVM CCTP destination chain that accepts a
+ *  zero-padded 20-byte Ethereum recipient address. */
+export function isEvmCctpChain(ch) {
+  if (!ch || typeof ch !== "object") return false;
+  const d = Number(ch.domain);
+  if (!Number.isSafeInteger(d) || d <= 0 || NON_EVM_CCTP_DOMAINS.has(d)) return false;
+  if (ch.evm === false) return false;
+  if (!Number.isSafeInteger(ch.chainId) || ch.chainId <= 0) return false;
+  if (typeof ch.usdc !== "string" || !ethers.isAddress(ch.usdc)) return false;
+  return true;
+}
 
 const TRANSMITTER_ABI = [
   "function receiveMessage(bytes message, bytes attestation) returns (bool)",
@@ -355,6 +383,47 @@ export class Cctp {
     return this.chains.find((c) => c.domain === Number(domain)) ?? null;
   }
 
+  /** Configured EVM CCTP destination chain for `domain`, or null if `domain`
+   *  is unknown or non-EVM. */
+  evmChain(domain) {
+    if (
+      typeof domain === "boolean" ||
+      (typeof domain !== "number" && typeof domain !== "string") ||
+      String(domain).trim() === ""
+    ) {
+      return null;
+    }
+    const d = Number(domain);
+    if (!Number.isSafeInteger(d) || d <= 0 || NON_EVM_CCTP_DOMAINS.has(d)) return null;
+    const ch = this.chain(d);
+    return isEvmCctpChain(ch) ? ch : null;
+  }
+
+  /** True iff this daemon can complete an outbound Ethereum -> Solana CCTP
+   *  payout on chain: CCTP and Solana relay are enabled, Circle's Solana V2
+   *  MessageTransmitter and TokenMessengerMinter state accounts are live on
+   *  the cluster, and the Solana treasury can fund ATA creation + receive. */
+  async canRelayToSolana(mint = null) {
+    if (!this.c.enabled || this.c.solRelay === false || !this.bridge.sol) return false;
+    const sol = this.bridge.sol;
+    const targetMint = mint && mint !== "sol" ? mint : this.solUsdcMint();
+    const minLamports = 2n * FEE_LAMPORTS + 2n * TOKEN_ACCOUNT_RENT_LAMPORTS + RENT_EXEMPT_MIN_LAMPORTS;
+    try {
+      await sol.ensureCluster();
+      if ((await sol.balance(sol.treasury.address)) < minLamports) return false;
+      const pdas = cctpPdas({ mint: targetMint });
+      const mt = await sol.rpc("getAccountInfo", [
+        pdas.messageTransmitter,
+        { encoding: "base64", commitment: "confirmed" },
+      ]);
+      if (!mt?.value || mt.value.owner !== MESSAGE_TRANSMITTER_V2) return false;
+      const tm = await readTokenMessenger(sol);
+      return Boolean(tm?.feeRecipient);
+    } catch {
+      return false;
+    }
+  }
+
   get inbound() {
     const s = this.bridge.state.data;
     return (s.cctpInbound ??= {});
@@ -488,7 +557,12 @@ export class Cctp {
   async advanceOutbound() {
     if (!this.c.enabled) return;
     const s = this.bridge.state.data;
-    for (const rec of [...Object.values(s.redemptions), ...Object.values(s.deposits)]) {
+    const records = [
+      ...Object.values(s.redemptions ?? {}),
+      ...Object.values(s.deposits ?? {}),
+      ...Object.values(s.solRedemptions ?? {}),
+    ];
+    for (const rec of records) {
       const o = rec.cctpOut;
       if (!o || o.stage === "claimed" || !o.burnTx) continue;
       try {
@@ -501,15 +575,17 @@ export class Cctp {
         if (m.destinationMintTxHash) o.claimTx = m.destinationMintTxHash;
         // A payout to Solana is relayed by the daemon; elsewhere the
         // recipient claims it with the attestation now recorded.
-        if (o.domain === DOMAIN.solana && o.stage !== "claimed" && this.bridge.sol) {
+        if (o.domain === DOMAIN.solana && o.stage !== "claimed" && this.bridge.sol && this.c.solRelay !== false) {
           if (await this.relayToSolana(o)) {
             o.stage = "claimed";
-            o.claimTx = o.solTx?.signature ?? null;
+            o.claimTx = o.solTx?.signature ?? o.claimTx ?? null;
+            delete o.error;
           }
         }
         this.bridge.state.save();
       } catch (e) {
         o.error = e.message;
+        this.bridge.state.save();
       }
     }
   }
@@ -536,22 +612,30 @@ export class Cctp {
     }
     const body = parseBurnBodyV2(h.body);
     const recipientAta = b58encode(Buffer.from(body.mintRecipient));
-    const mint = this.solUsdcMint();
+    const mint = o.mint ?? this.solUsdcMint();
     const bh = await sol.latestBlockhash();
     if (!o.ataReady) {
       // The program mints only into an existing token account, and creating
       // one in the same transaction would not fit, so it goes first.
       const acct = await sol.rpc("getAccountInfo", [recipientAta, { encoding: "base64", commitment: "confirmed" }]);
       if (!acct?.value) {
+        if (o.ataTx) {
+          const fate = await this.bridge.solTransferFate(o.ataTx);
+          if (fate === "pending") return false;
+          delete o.ataTx;
+        }
         if (!o.owner) throw new Error("the recipient's USDC account does not exist and its owner is unknown");
         const built = buildTx({
           feePayer: treasury,
           recentBlockhash: bh.blockhash,
           instructions: [ataCreateIdempotent({ payer: treasury.address, ata: recipientAta, owner: o.owner, mint })],
         });
+        o.ataTx = { signature: built.signature, lastValidBlockHeight: bh.lastValidBlockHeight };
+        this.bridge.state.save();
         await sol.send(built.tx);
         return false; // the next pass relays once the account exists
       }
+      delete o.ataTx;
       o.ataReady = true;
     }
     const tm = await readTokenMessenger(sol);

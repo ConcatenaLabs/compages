@@ -788,8 +788,18 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
           if (bridge.issuerOps?.has(m.assetId)) {
             try {
               const bo = await bridge.burnOnly(m.assetId);
-              burnOnly = { operator: bo.operator, ...burnOnlyJson(bo), limiterUnavailable: bo.limiterUnavailable };
-              if (chainSupply !== null) liability = (BigInt(chainSupply) - bo.deductAtoms).toString();
+              if (bo.hasTransientError) {
+                burnOnly = {
+                  operator: bo.operator,
+                  ...burnOnlyJson(bo),
+                  error: bo.transientError ?? "burn-only tree verification temporarily unavailable",
+                  limiterUnavailable: bo.limiterUnavailable,
+                };
+                liability = null;
+              } else {
+                burnOnly = { operator: bo.operator, ...burnOnlyJson(bo), limiterUnavailable: bo.limiterUnavailable };
+                if (chainSupply !== null) liability = (BigInt(chainSupply) - bo.deductAtoms).toString();
+              }
             } catch (e) {
               burnOnly = { error: e.message };
               liability = null;
@@ -1182,9 +1192,10 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
           if (!body.solAddress) return send(400, { error: "solAddress required" });
           let seqAddress;
           try {
-            seqAddress = await bridge.createSolRedeemIntent(String(body.solAddress));
+            seqAddress = await bridge.createSolRedeemIntent(String(body.solAddress), body);
           } catch (e) {
             if (e.badRequest) return send(400, { error: e.message });
+            if (e.unavailable || e.busy) return send(e.status ?? 503, { error: e.message });
             throw e;
           }
           return send(200, {

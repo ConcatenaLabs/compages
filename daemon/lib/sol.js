@@ -581,8 +581,12 @@ export class Sol {
   }
 
   /** How many base units of its mint `tokenAccountAddress` gained in
-   *  transaction `sig` (see receivedLamports for the throw-vs-zero contract). */
-  async receivedTokenAmount(sig, tokenAccountAddress) {
+   *  transaction `sig` while owned by `expectedOwner` (see receivedLamports
+   *  for the throw-vs-zero contract). */
+  async receivedTokenAmount(sig, tokenAccountAddress, expectedOwner) {
+    if (!expectedOwner) {
+      throw new Error("receivedTokenAmount requires expectedOwner");
+    }
     const tx = await this.transaction(sig);
     if (!tx) throw new Error(`finalized transaction ${sig} not returned by the RPC (lagging node?)`);
     if (tx.meta?.err) return 0n;
@@ -593,10 +597,48 @@ export class Sol {
     ];
     const i = keys.indexOf(tokenAccountAddress);
     if (i < 0) return 0n;
-    const bal = (list) =>
-      BigInt((list ?? []).find((b) => b.accountIndex === i)?.uiTokenAmount.amount ?? 0);
-    const delta = bal(tx.meta.postTokenBalances) - bal(tx.meta.preTokenBalances);
+    const post = (tx.meta.postTokenBalances ?? []).find((b) => b.accountIndex === i);
+    if (!post || post.owner !== expectedOwner) return 0n;
+    const pre = (tx.meta.preTokenBalances ?? []).find((b) => b.accountIndex === i);
+    if (pre && pre.owner !== expectedOwner) return 0n;
+    const delta = BigInt(post.uiTokenAmount?.amount ?? 0) - BigInt(pre?.uiTokenAmount?.amount ?? 0);
     return delta > 0n ? delta : 0n;
+  }
+
+  /** How many base units `sourceAddress` sent into the operator treasury in
+   *  finalized sweep transaction `sig` (`mint === "sol"` for lamports, else an
+   *  SPL mint). Returns 0n if the transaction failed or moved nothing to the
+   *  treasury; throws if a finalized transaction cannot be fetched. */
+  async sweptToTreasury(sig, sourceAddress, mint, tokenProgram = TOKEN_PROGRAM) {
+    const tx = await this.transaction(sig);
+    if (!tx) throw new Error(`finalized transaction ${sig} not returned by the RPC (lagging node?)`);
+    if (tx.meta?.err) return 0n;
+    if (sourceAddress === this.treasury.address) return 0n;
+    const keys = [
+      ...tx.transaction.message.accountKeys,
+      ...(tx.meta.loadedAddresses?.writable ?? []),
+      ...(tx.meta.loadedAddresses?.readonly ?? []),
+    ];
+    const iSrc = keys.indexOf(sourceAddress);
+    if (iSrc < 0) return 0n;
+    if (mint === "sol") {
+      const iDst = keys.indexOf(this.treasury.address);
+      if (iDst < 0) return 0n;
+      const lost = BigInt(tx.meta.preBalances[iSrc] ?? 0) - BigInt(tx.meta.postBalances[iSrc] ?? 0);
+      return lost > 0n ? lost : 0n;
+    }
+    const treasuryAta = ataAddress(this.treasury.address, mint, tokenProgram);
+    const iDst = keys.indexOf(treasuryAta);
+    if (iDst < 0) return 0n;
+    const preSrc = (tx.meta.preTokenBalances ?? []).find((b) => b.accountIndex === iSrc);
+    const postSrc = (tx.meta.postTokenBalances ?? []).find((b) => b.accountIndex === iSrc);
+    const preDst = (tx.meta.preTokenBalances ?? []).find((b) => b.accountIndex === iDst);
+    const postDst = (tx.meta.postTokenBalances ?? []).find((b) => b.accountIndex === iDst);
+    if (!postDst || postDst.owner !== this.treasury.address) return 0n;
+    const lost = BigInt(preSrc?.uiTokenAmount?.amount ?? 0) - BigInt(postSrc?.uiTokenAmount?.amount ?? 0);
+    const gained = BigInt(postDst.uiTokenAmount?.amount ?? 0) - BigInt(preDst?.uiTokenAmount?.amount ?? 0);
+    if (lost <= 0n || gained <= 0n) return 0n;
+    return lost < gained ? lost : gained;
   }
 
   async send(txBytes) {
