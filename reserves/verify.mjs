@@ -57,7 +57,7 @@ import { supplyFromAudit } from "./lib/figures.mjs";
 import { runAudit } from "./lib/audit.mjs";
 import { seqClient, ethProvider, vaultFigures, solClient, checkBurn, checkTransfer } from "./lib/chains.mjs";
 import { nodeReader, operatorClient, Trees } from "./lib/burnonly.mjs";
-import { issuedOf, burnedOf } from "../daemon/lib/burnonly.js";
+import { issuedOf, burnedOf, verifyBurnOnlyTreeAsync, isTreeNotFoundError } from "../daemon/lib/burnonly.js";
 
 function parseArgs(argv) {
   const o = { target: null };
@@ -144,20 +144,57 @@ async function rederiveBurnOnly(seq, p, a) {
     }
     if (live && trees) {
       const [rt, rv] = o.round.split(":");
-      const t = await trees.get(rt, Number(rv)).catch(() => null);
-      const levels = t?.nodes ?? [];
-      let placed = t?.burn === true && t.asset === a.assetId;
-      if (placed && o.kind === "batch") placed = txid === rt && vout === Number(rv) && out.script === levels[levels.length - 1]?.[0]?.script_pubkey;
-      else if (placed && o.kind === "node") placed = out.script === levels[o.level]?.[o.index]?.script_pubkey;
-      else if (placed && o.kind === "entry") {
+      const t = await trees.get(rt, Number(rv)).catch((err) => {
+        if (!isTreeNotFoundError(err)) throw err;
+        return null;
+      });
+      let built = null;
+      try {
+        built = t ? await verifyBurnOnlyTreeAsync(t, a.assetId, rt, Number(rv)) : null;
+      } catch {
+        built = null;
+      }
+      const roundTx = built ? await reader.tx(rt) : null;
+      const roundOut = roundTx?.vout?.[Number(rv)];
+      let placed =
+        Boolean(built) &&
+        Boolean(roundTx?.inChain) &&
+        roundOut?.asset === a.assetId &&
+        roundOut?.value === built.top.value &&
+        roundOut?.script === built.top.script_pubkey;
+      if (placed && o.kind === "batch") {
+        placed = txid === rt && vout === Number(rv) && out.script === built.top.script_pubkey && out.value === built.top.value;
+      } else if (placed && o.kind === "node") {
+        const nd = built.levels[o.level]?.[o.index];
+        placed = Boolean(nd) && out.script === nd.script_pubkey && out.value === nd.value;
+      } else if (placed && o.kind === "entry") {
         placed = false;
         for (const i of made.vin) {
           const ps = i.txid ? (await reader.tx(i.txid))?.vout?.[i.vout]?.script : null;
-          if ((levels[0] ?? []).some((n) => n.script_pubkey === ps)) placed = true;
+          for (const lowest of built.levels[0] ?? []) {
+            if (lowest.script_pubkey !== ps) continue;
+            if (o.index !== undefined) {
+              const entry = built.entries[o.index];
+              if (
+                o.index >= lowest.children[0] &&
+                o.index < lowest.children[1] &&
+                entry &&
+                out.script === entry.script_pubkey &&
+                out.value === entry.value
+              ) {
+                placed = true;
+              }
+            } else {
+              for (let idx = lowest.children[0]; idx < lowest.children[1]; idx++) {
+                const entry = built.entries[idx];
+                if (entry && out.script === entry.script_pubkey && out.value === entry.value) placed = true;
+              }
+            }
+          }
         }
       }
       if (!placed) {
-        bad(`${name}: ${o.outpoint} is not where the operator's published tree ${o.round} puts a ${o.kind}`);
+        bad(`${name}: ${o.outpoint} is not where the operator's verified burn-only tree ${o.round} puts a ${o.kind}`);
         continue;
       }
     }

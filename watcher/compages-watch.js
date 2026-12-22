@@ -373,6 +373,9 @@ async function checkReserves() {
     try {
       let supply = await supplyAtoms(m.assetId, { blocksOnly: issuerOps.has(m.assetId) });
       const bo = await burnOnly(m.assetId);
+      if (bo?.hasTransientError) {
+        throw new Error(bo.transientError ?? "burn-only tree verification temporarily unavailable");
+      }
       if (bo && supply !== null) {
         row.chainSupply = `${supply}`;
         supply -= bo.deductAtoms;
