@@ -958,6 +958,7 @@ Configuration reference (`daemon/config.example.json`):
 | `ethStuckMinutes`, `ethTxWaitMs` | When an unmined payout is replaced at the same nonce with higher fees (default 10), and how long one send waits for mining (default 180000) |
 | `minOperatorGasWei`, `minFeeAssetBalance`, `minSolTreasuryLamports` | Balances below which the health report and alerts warn (defaults 0.02 ETH, 1 unit, 0.05 SOL) |
 | `phaseStaleMinutes`, `invariantIntervalMs`, `gapCheckMinutes` | When a loop phase that keeps failing is reported (default 10), how often supply invariants are checked (default 60000) and how often vault deposit counts are reconciled (default 10) |
+| `haltOnUnreadableEscrow`, `invariantIdleIntentMs`, `destroyConfirmations` | Whether an asset whose on-chain backing cannot be read on two checks in a row is halted (default false: logged and skipped), how often a Solana wrap address no longer watched is re-read for the backing check (default 600000), and how deep a redemption's burn must be before it counts as destroyed (default 1) |
 | `stateFile` | Path of the JSON state file |
 
 The Sequentia wallet named in `seqWallet` must hold enough of `seqFeeAsset`
@@ -1004,11 +1005,24 @@ problems are pushed to `alertUrl` once a minute, repeated every
 clear.
 
 Supply invariants are checked every minute against the chain: the supply the
-Sequentia chain reports may never exceed the daemon's ledger, and for assets
-that keep an escrow ledger, circulating supply may never exceed escrow beyond
-what is in flight. A breach seen on two consecutive checks halts minting for
-that asset until an operator clears it, and an escrow ledger that would go
-negative halts payouts too. A halt is sticky on purpose.
+Sequentia chain reports may never exceed the daemon's ledger, and for every
+asset, circulating supply may never exceed what its source chains actually
+hold beyond what is in flight (paid out or set aside on a vault, not yet
+burned). Backing is read live, never from the escrow ledger: the unreserved
+balance of every watched vault (balance less owed, queued and cancelled
+payouts) and, with the Solana leg configured, the treasury and every funded
+wrap address. A breach seen on two consecutive checks halts minting for that
+asset until an operator clears it, and an escrow ledger that would go negative
+on a payout halts payouts too. A backing read that fails is logged and the
+check skipped for that pass, unless `haltOnUnreadableEscrow` is set, in which
+case two failed reads in a row halt minting as well. A halt is sticky on
+purpose.
+
+A redemption's burn counts as destroyed only once it is in a block
+(`destroyConfirmations`, default 1). Until then the signed burn is kept and
+examined every pass: broadcast again if it left the mempool, rebuilt if its
+inputs went elsewhere, and handed to the operator if it has not confirmed in
+`unresolvedHours`.
 
 Records that need a person, and halts, are handled with `admin.js`, which
 talks to the running daemon's admin API (enabled by `adminToken`):

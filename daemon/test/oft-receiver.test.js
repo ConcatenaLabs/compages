@@ -278,6 +278,9 @@ test("OftUnrecognized arrivals are recorded once, beside a CCTP unrecognized arr
     filters: {
       Deposited: () => ({ name: "Deposited" }),
       CctpUnrecognized: () => ({ name: "CctpUnrecognized" }),
+      Rebalanced: () => ({ name: "Rebalanced" }),
+      RebalancedIn: () => ({ name: "RebalancedIn" }),
+      LockedStablecoinBurned: () => ({ name: "LockedStablecoinBurned" }),
     },
     queryFilter: async (filter) => (filter.name === "CctpUnrecognized" ? [cctpEv] : []),
   };

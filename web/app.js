@@ -3008,6 +3008,11 @@ async function refreshReserves() {
         `${formatAtoms(a.issuedAtoms, precision)} minted, of which ${formatAtoms(a.issuerHeldAtoms, precision)} is still held by the bridge and issued to nobody.`
       );
     }
+    // Returned for a peg-out and not yet paid in BTC: still owed, so still
+    // in circulation.
+    if (a.earmarkedPegoutAtoms && BigInt(a.earmarkedPegoutAtoms) > 0n) {
+      lines.push(`${formatAtoms(a.earmarkedPegoutAtoms, precision)} more is held for peg-outs awaiting their BTC, and counts as circulating.`);
+    }
     if (a.custody) lines.push(`Reserve held as ${a.custody}.`);
     row.innerHTML =
       `<div class="head"><span class="tick">${escapeHtml(label)}</span><span class="verdict ${vcls}">${escapeHtml(verdict)}</span></div>` +

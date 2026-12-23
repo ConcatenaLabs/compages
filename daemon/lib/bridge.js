@@ -252,6 +252,11 @@ class Mutex {
   }
 }
 
+/** Redemption states in which the payout has left the source chain's
+ *  unreserved backing (paid, owed to a recipient, queued, or cancelled and
+ *  reinstatable on the vault) while its units are not yet burned. */
+const PAID_NOT_BURNED = new Set(["releasing", "queued", "release_cancelled", "released", "destroy_pending", "destroying"]);
+
 export class Bridge {
   /**
    * @param {object} cfg     daemon config
@@ -775,16 +780,65 @@ export class Bridge {
   }
 
   /** Atoms of an asset this bridge has provably destroyed, summed from the
-   *  wallet's own burn transactions. */
+   *  wallet's own burn transactions.
+   *
+   *  Only a burn that is in a block counts. One sitting in the mempool can
+   *  still be evicted, and counting it would understate the supply by its
+   *  amount for as long as it is gone. A burn is recorded in `destroyTxid`
+   *  only once it has confirmed (finishDestroy); a record settled before that
+   *  rule carries no `destroyConfirmedAt`, so its burn is checked on the node
+   *  here, once, before it is counted. */
   async burnedAtoms(assetId) {
     let burned = 0n;
-    for (const rec of Object.values(this.state.data.redemptions)) {
-      if (rec.assetId === assetId && rec.destroyTxid) burned += BigInt(rec.sats);
-    }
-    for (const rec of Object.values(this.state.data.solRedemptions)) {
-      if (rec.assetId === assetId && rec.destroyTxid) burned += BigInt(rec.sats);
+    const s = this.state.data;
+    for (const rec of [...Object.values(s.redemptions ?? {}), ...Object.values(s.solRedemptions ?? {})]) {
+      if (rec.assetId !== assetId || !rec.destroyTxid) continue;
+      if (!rec.destroyConfirmedAt) {
+        if ((await this.burnTxState(rec.destroyTxid)) !== "confirmed") {
+          this._unconfirmedBurns ??= new Set();
+          if (!this._unconfirmedBurns.has(rec.destroyTxid)) {
+            this._unconfirmedBurns.add(rec.destroyTxid);
+            this.log(`redemption ${rec.key}: burn ${rec.destroyTxid} is not in a block; not counted as destroyed`);
+          }
+          continue;
+        }
+        rec.destroyConfirmedAt = new Date().toISOString();
+        this.state.save();
+      }
+      burned += BigInt(rec.sats);
     }
     return burned;
+  }
+
+  /** Where one of the wallet's burn transactions stands on the Sequentia
+   *  node:
+   *
+   *    "confirmed"   in a block, `destroyConfirmations` deep (default 1)
+   *    "mempool"     waiting in the mempool, or in a block not yet that deep
+   *    "conflicted"  displaced by a conflicting transaction that confirmed,
+   *                  so it can never land as built
+   *    "absent"      in neither: never broadcast, or evicted
+   *
+   *  Throws when the node cannot answer: "I could not ask" is not "absent". */
+  async burnTxState(txid) {
+    const need = Math.max(1, Number(this.cfg.destroyConfirmations ?? 1));
+    let gt = null;
+    try {
+      gt = await this.seq.call("gettransaction", { txid });
+    } catch (e) {
+      if (e.code !== -5) throw e; // -5: not a wallet transaction (yet)
+    }
+    const confs = Number(gt?.confirmations ?? 0);
+    if (confs >= need) return "confirmed";
+    if (confs > 0) return "mempool";
+    if (confs < 0) return "conflicted";
+    try {
+      await this.seq.node("getmempoolentry", { txid });
+      return "mempool";
+    } catch (e) {
+      if (e.code !== -5) throw e; // -5: not in the mempool
+    }
+    return "absent";
   }
 
   /** Record that `units` left a source's escrow on release. `rec` is debited
@@ -848,6 +902,7 @@ export class Bridge {
               this.recordUnrecognized(ev, address);
             }
           }
+          await this.indexEscrowMovements(vault, address, from, to);
         }
         s.lastEthBlock = to;
         this.state.save();
@@ -899,6 +954,80 @@ export class Bridge {
         }
       }
     }
+  }
+
+  /** Escrow the vault's owner moved without a deposit or a payout: liquidity
+   *  rebalanced out (Rebalanced) or in (RebalancedIn), and a locked
+   *  stablecoin's escrow burned at its hand-off to the issuer
+   *  (LockedStablecoinBurned). Each changes what a source's escrow holds, so
+   *  its ledger follows; otherwise `escrowedUnits` would keep claiming units
+   *  that left, and a redemption would be sent against them.
+   *
+   *  Each event is applied once, by its log position, so re-reading a range
+   *  after a crash does not apply it twice. Two kinds are left alone:
+   *  liquidity moved to another vault this daemon watches (the source's escrow
+   *  on this chain is unchanged), and a CCTP consolidation from the bridge's
+   *  own Solana treasury, which the CCTP pipeline credits when it lands. */
+  async indexEscrowMovements(vault, vaultAddress, from, to) {
+    const s = this.state.data;
+    const events = [];
+    for (const name of ["Rebalanced", "RebalancedIn", "LockedStablecoinBurned"]) {
+      for (const ev of await vault.queryFilter(vault.filters[name](), from, to)) events.push({ name, ev });
+    }
+    events.sort((a, b) => (a.ev.blockNumber - b.ev.blockNumber) || ((a.ev.index ?? a.ev.logIndex ?? 0) - (b.ev.index ?? b.ev.logIndex ?? 0)));
+    for (const { name, ev } of events) {
+      const id = `${String(ev.transactionHash).toLowerCase()}:${ev.index ?? ev.logIndex ?? 0}`;
+      s.escrowMovements ??= {};
+      if (s.escrowMovements[id]) continue;
+      const token = ev.args.token === ethers.ZeroAddress ? "eth" : String(ev.args.token).toLowerCase();
+      const tokenKey = tokenKeyOf(this.cfg.ethChainId, token);
+      const amount = BigInt(ev.args.amount);
+      let delta = name === "RebalancedIn" ? amount : -amount;
+      let skipped = null;
+      if (name === "Rebalanced" && this.eth.vaultAddresses.includes(String(ev.args.to).toLowerCase())) {
+        skipped = "moved to another watched vault";
+      } else if (name === "RebalancedIn" && this.isOwnConsolidation(ev.args)) {
+        skipped = "a consolidation the CCTP pipeline credits";
+      }
+      const mapping = this.mappingFor(tokenKey);
+      const src = mapping?.sources?.[tokenKey];
+      if (skipped) delta = 0n;
+      else if (src?.escrowedUnits !== undefined && delta !== 0n) this.adjustEscrow(mapping, tokenKey, delta, `${name} in ${ev.transactionHash}`);
+      s.escrowMovements[id] = {
+        vault: vaultAddress,
+        event: name,
+        tokenKey,
+        amount: amount.toString(),
+        applied: delta.toString(),
+        ...(skipped ? { skipped } : {}),
+        ...(name === "Rebalanced" ? { to: String(ev.args.to), destination: ev.args.destination } : {}),
+        ethTxHash: ev.transactionHash,
+        ethBlock: ev.blockNumber,
+      };
+      this.state.save();
+      this.log(`vault ${vaultAddress}: ${name} of ${amount} ${tokenKey}${skipped ? ` (${skipped}; ledger unchanged)` : ""}`);
+    }
+  }
+
+  /** A RebalancedIn that is the bridge's own CCTP consolidation from its
+   *  Solana treasury. */
+  isOwnConsolidation(args) {
+    if (!this.sol?.treasury?.address || Number(args.sourceDomain) !== 5) return false;
+    const treasury = `0x${Buffer.from(b58decode(this.sol.treasury.address)).toString("hex")}`;
+    return String(args.sender).toLowerCase() === treasury.toLowerCase();
+  }
+
+  /** Move a source's escrow ledger by `delta` units for something the
+   *  vault's owner did. Unlike a payout's debit, falling below zero does not
+   *  halt: the ledger was simply short of what the vault held, and whether
+   *  backing is short is decided against the chain (checkInvariants). */
+  adjustEscrow(mapping, tokenKey, delta, why) {
+    const src = mapping.sources?.[tokenKey];
+    if (!src) return;
+    this.escrowEpoch = (this.escrowEpoch ?? 0) + 1;
+    const now = BigInt(src.escrowedUnits ?? "0") + BigInt(delta);
+    if (now < 0n) this.log(`${tokenKey}: escrow ledger would go negative by ${-now} units on ${why}; set to zero`);
+    src.escrowedUnits = (now < 0n ? 0n : now).toString();
   }
 
   /** The state key of deposit `nonce` on `vaultAddress`. The primary vault
@@ -2732,9 +2861,10 @@ export class Bridge {
       this.state.save();
       return;
     }
-    // Pin the vault holding this source's escrow now, so a later config change
-    // cannot redirect an in-flight release to a vault that never held it.
-    rec.vault = src.vault ?? mapping.vault ?? this.cfg.vaultAddress ?? null;
+    // The vault this source's escrow is expected in. A source configured with
+    // its own vault is pinned to it; otherwise the vault is chosen again by
+    // liquidity right before the release (releaseVaultFor).
+    rec.vault ??= src.vault ?? mapping.vault ?? this.cfg.vaultAddress ?? null;
     rec.symbol = mapping.symbol;
 
     const units = atomsToUnits(rec.sats, src.decimals, mapping.precision);
@@ -2774,9 +2904,73 @@ export class Bridge {
       return;
     }
 
+    // Pay from a vault that can cover it. Chosen here, right before the
+    // release, and recorded on the record, which is from then on the vault
+    // every later pass pays from and asks about this redemption.
+    const vault = await this.releaseVaultFor(rec, mapping, src, units);
+    if (vault === null) {
+      rec.status = "awaiting_liquidity";
+      rec.waiting = `no watched vault holds ${units} unreserved units of ${src.tokenKey}`;
+      this.state.save();
+      this.log(`redemption ${rec.key}: ${rec.waiting}; awaiting rebalance`);
+      return;
+    }
+    rec.vault = vault;
+    delete rec.waiting;
+
     rec.status = "new";
     this.state.save();
     await this.releaseRedemption(rec, mapping);
+  }
+
+  /** The vault a redemption of `units` of source `src` is paid from.
+   *
+   *  A source configured with a vault of its own is always paid from it: that
+   *  vault is where its escrow is meant to be (a stablecoin destined for a
+   *  hand-off, say). Otherwise any watched vault may hold the token: a
+   *  deposit lands in whichever vault the page named at the time, so pinning
+   *  every redemption to the vault of an asset's very first deposit strands
+   *  the rest. The asset's own vault is preferred, then the deposit vault,
+   *  then the primary vault, then the others; the first whose unreserved
+   *  balance, less releases from it still in flight, covers `units` is
+   *  chosen. Null when none does. When no balance could be read the preferred
+   *  vault is used, as before, and a short vault parks the release on its
+   *  revert.
+   *
+   *  A redemption a vault has already taken on (paid, queued, owed or
+   *  cancelled) stays with that vault: its replay guard is per vault, and
+   *  asking another one would read "not paid" and pay twice. */
+  async releaseVaultFor(rec, mapping, src, units) {
+    if (rec.vault && rec.ethPayoutAttempted) {
+      const id = redemptionIdOf(this.cfg.seqChainLabel, rec.txid, rec.vout);
+      if (await this.eth.vaultFor(rec.vault).processedRedemptions(id)) return rec.vault;
+    }
+    if (mapping.sources && src.vault) return src.vault;
+    const lower = (a) => String(a).toLowerCase();
+    const watched = new Set((this.eth.vaultAddresses ?? []).map(lower));
+    const candidates = [
+      ...new Set([mapping.vault, this.cfg.depositVault, this.cfg.vaultAddress, ...watched].filter(Boolean).map(lower)),
+    ].filter((a) => watched.has(a));
+    const fallback = rec.vault ?? mapping.vault ?? this.cfg.vaultAddress ?? null;
+    if (candidates.length <= 1) return candidates[0] ?? fallback;
+    const tokenAddr = rec.tokenKey?.endsWith(":eth") || src.token === "eth" ? ethers.ZeroAddress : src.token ?? mapping.token;
+    let readAny = false;
+    for (const address of candidates) {
+      let free;
+      try {
+        free = (await this.eth.vaultBacking(this.eth.vaultFor(address), tokenAddr)).unreserved;
+      } catch (e) {
+        this.log(`redemption ${rec.key}: could not read vault ${address}: ${e.message}`);
+        continue;
+      }
+      readAny = true;
+      for (const r of Object.values(this.state.data.redemptions)) {
+        if (r === rec || r.status !== "releasing" || r.tokenKey !== rec.tokenKey) continue;
+        if (lower(r.vault ?? "") === address) free -= BigInt(r.amountUnits ?? "0");
+      }
+      if (free >= units) return address;
+    }
+    return readAny ? null : fallback;
   }
 
   async releaseRedemption(rec, mapping) {
@@ -4175,52 +4369,97 @@ export class Bridge {
       this.state.save(); // persisted BEFORE broadcast
     }
     const { txid, hex } = rec.burn;
-    let visible = false;
+    // The recorded burn is final only once it is in a block. Until then it is
+    // kept, with its signed bytes, and examined every pass: one evicted from
+    // the mempool is broadcast again, one whose inputs went elsewhere is
+    // rebuilt, and one still waiting is left to wait.
+    let where = "unknown";
     try {
-      visible = await this.txVisible(txid);
+      where = await this.burnTxState(txid);
     } catch {}
-    if (!visible) {
-      try {
-        await this.seq.node("sendrawtransaction", { hexstring: hex });
-      } catch (e) {
-        if (/missing-inputs|missingorspent|bad-txns-inputs/i.test(e.message)) {
-          // Its inputs are gone. If our burn had spent them it would be
-          // visible, and it is not, so something else did: this transaction
-          // can never land, and building a new one cannot double-burn.
-          let stillVisible = false;
-          try {
-            stillVisible = await this.txVisible(txid);
-          } catch {}
-          if (!stillVisible) {
-            await this.seq.call("abandontransaction", { txid }).catch(() => {});
-            delete rec.burn;
-            rec.status = "destroy_pending";
-            rec.error = "recorded burn's inputs were spent elsewhere; rebuilding";
-            this.state.save();
-            this.log(`redemption ${rec.key}: ${rec.error}`);
-            return;
-          }
-        } else if (!/already in (block ?chain|the mempool)|txn-already-(known|in-mempool)/i.test(e.message)) {
-          this.waitOnBurn(rec, `burn ${txid} could not be broadcast: ${e.message}`);
+    if (where === "confirmed") return this.finishDestroy(rec, mapping, label, txid);
+    if (where === "mempool") return this.awaitBurnConfirmation(rec, txid);
+    if (where === "conflicted") {
+      // A conflicting transaction confirmed in its place: this one can never
+      // land, so a fresh burn cannot destroy the same units twice.
+      await this.seq.call("abandontransaction", { txid }).catch(() => {});
+      delete rec.burn;
+      delete rec.waiting;
+      rec.status = "destroy_pending";
+      rec.error = `burn ${txid} was displaced by a conflicting transaction; rebuilding`;
+      this.state.save();
+      this.log(`redemption ${rec.key}: ${rec.error}`);
+      return;
+    }
+    // Absent (never broadcast, or evicted before it confirmed), or the node
+    // could not say: broadcasting the same signed bytes again is harmless
+    // either way, since it is the same transaction.
+    try {
+      await this.seq.node("sendrawtransaction", { hexstring: hex });
+    } catch (e) {
+      if (/missing-inputs|missingorspent|bad-txns-inputs/i.test(e.message)) {
+        // Its inputs are gone. If our burn had spent them it would be
+        // visible, and it is not, so something else did: this transaction
+        // can never land, and building a new one cannot double-burn.
+        let stillVisible = false;
+        try {
+          stillVisible = await this.txVisible(txid);
+        } catch {}
+        if (!stillVisible) {
+          await this.seq.call("abandontransaction", { txid }).catch(() => {});
+          delete rec.burn;
+          delete rec.waiting;
+          rec.status = "destroy_pending";
+          rec.error = "recorded burn's inputs were spent elsewhere; rebuilding";
+          this.state.save();
+          this.log(`redemption ${rec.key}: ${rec.error}`);
           return;
         }
-      }
-      const fate = await this.confirmBroadcast(txid);
-      if (fate === "absent") {
-        // Rejected by the mempool yet not conflicting: rebuild from fresh coins.
-        delete rec.burn;
-        rec.status = "destroy_pending";
-        rec.error = "burn was rejected by the mempool; rebuilding";
-        this.state.save();
-        this.log(`redemption ${rec.key}: ${rec.error}`);
-        return;
-      }
-      if (fate === "unknown") {
-        this.waitOnBurn(rec, `could not establish whether burn ${txid} was broadcast`);
+      } else if (!/already in (block ?chain|the mempool)|txn-already-(known|in-mempool)/i.test(e.message)) {
+        this.waitOnBurn(rec, `burn ${txid} could not be broadcast: ${e.message}`);
         return;
       }
     }
-    return this.finishDestroy(rec, mapping, label, txid);
+    const fate = await this.confirmBroadcast(txid);
+    if (fate === "absent") {
+      // Rejected by the mempool yet not conflicting: rebuild from fresh coins.
+      delete rec.burn;
+      delete rec.waiting;
+      rec.status = "destroy_pending";
+      rec.error = "burn was rejected by the mempool; rebuilding";
+      this.state.save();
+      this.log(`redemption ${rec.key}: ${rec.error}`);
+      return;
+    }
+    if (fate === "unknown") {
+      this.waitOnBurn(rec, `could not establish whether burn ${txid} was broadcast`);
+      return;
+    }
+    rec.burn.broadcastAt ??= new Date().toISOString();
+    if (where === "absent" && rec.burn.seenAt) {
+      rec.burn.rebroadcasts = (rec.burn.rebroadcasts ?? 0) + 1;
+      this.log(`redemption ${rec.key}: burn ${txid} had left the mempool unconfirmed; broadcast it again`);
+    }
+    rec.burn.seenAt ??= new Date().toISOString();
+    return this.awaitBurnConfirmation(rec, txid);
+  }
+
+  /** A burn that is broadcast and not yet in a block: wait for it. It stays
+   *  "destroying", with its transaction kept, so it is examined again next
+   *  pass; only one that has not confirmed in `unresolvedHours` is handed to
+   *  the operator. */
+  awaitBurnConfirmation(rec, txid) {
+    rec.burn.seenAt ??= new Date().toISOString();
+    const since = Date.parse(rec.burn.broadcastAt ?? rec.burn.seenAt ?? rec.burn.builtAt ?? rec.createdAt);
+    const hours = (Date.now() - since) / 3_600_000;
+    if (hours > (this.cfg.unresolvedHours ?? 24)) {
+      this.waitOnBurn(rec, `burn ${txid} has not confirmed in ${Math.floor(hours)} h`);
+      return;
+    }
+    rec.status = "destroying";
+    delete rec.error;
+    rec.waiting = `burn ${txid} is broadcast; waiting for it to confirm`;
+    this.state.save();
   }
 
   /** Keep a recorded burn and try it again next tick; only a burn nobody can
@@ -4235,13 +4474,18 @@ export class Bridge {
     this.log(`redemption ${rec.key}: ${why}${rec.status === "destroy_manual" ? "; parked for the operator" : ""}`);
   }
 
+  /** Settle a redemption whose burn is in a block. Called only once the
+   *  node has confirmed it (destroyRedeemedLocked); `destroyConfirmedAt` is
+   *  what lets burnedAtoms count it without asking again. */
   finishDestroy(rec, mapping, label, txid) {
     if (rec.status === "done") return;
     this.escrowEpoch = (this.escrowEpoch ?? 0) + 1;
     rec.destroyTxid = txid;
+    rec.destroyConfirmedAt ??= new Date().toISOString();
     delete rec.burn;
     delete rec.pendingDestroy;
     delete rec.error;
+    delete rec.waiting;
     mapping.mintedSats = (BigInt(mapping.mintedSats) - BigInt(rec.sats)).toString();
     rec.status = "done";
     this.state.save();
@@ -4367,10 +4611,19 @@ export class Bridge {
    *
    *  Two rules, from the unified-asset standard: the supply the CHAIN reports
    *  may never exceed this daemon's own ledger (anything beyond it was minted
-   *  by something other than a verified deposit), and for assets that keep an
-   *  escrow ledger, circulating supply may never exceed escrow beyond what is
-   *  in flight (paid out, not yet burned). A breach halts minting for the
-   *  asset; the operator investigates and clears it (admin API). */
+   *  by something other than a verified deposit), and circulating supply may
+   *  never exceed what the source chains actually hold for it, beyond what is
+   *  in flight (paid out or set aside for a payout, not yet burned). Backing
+   *  is read live from the chains for every asset, never from the daemon's
+   *  escrow ledger: the unreserved balance of every watched vault
+   *  (Eth.escrowBalance) and, when the Solana leg is configured, what the
+   *  treasury and the wrap addresses hold. A breach halts minting for the
+   *  asset; the operator investigates and clears it (admin API).
+   *
+   *  A backing read that fails is reported and logged, and the rule is not
+   *  judged on that pass: an RPC outage is not a shortfall. With
+   *  `haltOnUnreadableEscrow` set, an asset whose backing cannot be read on
+   *  two passes in a row is halted as well. */
   async checkInvariants() {
     const every = this.cfg.invariantIntervalMs ?? 60_000;
     if (this._lastInvariants && Date.now() - this._lastInvariants < every) return;
@@ -4396,6 +4649,8 @@ export class Bridge {
       if (this._suspect?.has(k)) this.halt(assetId, "mint", reason);
       else this.log(`invariant ${rule} failed once for ${assetId} (${reason}); halting if it repeats`);
     };
+    // One read of each chain balance per pass, shared by every asset on it.
+    const reads = new Map();
     for (const [key, m] of Object.entries(s.mappings)) {
       if (m.retired) continue;
       let supply;
@@ -4441,32 +4696,121 @@ export class Bridge {
       if (supply > ledger + pending) {
         breach(m.assetId, "supply", `chain supply ${supply}${bo ? " outside burn-only batches" : ""} exceeds the ledger ${ledger}`);
       }
-      if (m.sources && Object.values(m.sources).every((src) => src.escrowedUnits !== undefined)) {
-        let escrow = 0n;
-        for (const src of Object.values(m.sources)) {
-          escrow += unitsToAtoms(src.escrowedUnits, src.decimals, m.precision);
+      // Paid out, or set aside on a vault for a payout (queued, owed to a
+      // recipient that refused it, cancelled but reinstatable), and not yet
+      // burned: gone from unreserved backing while still in the supply.
+      let inFlight = 0n;
+      for (const r of [...Object.values(s.redemptions), ...Object.values(s.solRedemptions)]) {
+        if (r.assetId === m.assetId && PAID_NOT_BURNED.has(r.status)) inFlight += BigInt(r.sats);
+      }
+      // Burned on one chain by CCTP and not yet minted on the other: still
+      // backing, just in transit.
+      const transit = this.cctp?.inTransit(m.assetId).atoms ?? 0n;
+      row.inTransit = transit.toString();
+      row.inFlight = inFlight.toString();
+      const ledgerSources = Object.values(m.sources ?? {});
+      if (ledgerSources.length && ledgerSources.every((src) => src.escrowedUnits !== undefined)) {
+        let ledgerEscrow = 0n;
+        for (const src of ledgerSources) ledgerEscrow += unitsToAtoms(src.escrowedUnits, src.decimals, m.precision);
+        row.ledgerEscrow = ledgerEscrow.toString();
+      }
+      let backing = null;
+      try {
+        backing = await this.onChainBacking(m, reads);
+      } catch (e) {
+        row.escrowError = e.message;
+        this.log(`invariant escrow for ${m.assetId} not judged this pass: on-chain backing unreadable (${e.message})`);
+        if (this.cfg.haltOnUnreadableEscrow) {
+          breach(m.assetId, "escrow-unreadable", `on-chain backing could not be read: ${e.message}`);
         }
-        let inFlight = 0n;
-        for (const r of [...Object.values(s.redemptions), ...Object.values(s.solRedemptions)]) {
-          if (r.assetId === m.assetId && ["released", "destroy_pending", "destroying"].includes(r.status)) {
-            inFlight += BigInt(r.sats);
-          }
-        }
-        // Burned on one chain by CCTP and not yet minted on the other: still
-        // backing, just in transit.
-        const transit = this.cctp?.inTransit(m.assetId).atoms ?? 0n;
-        escrow += transit;
+      }
+      if (backing) {
+        const escrow = backing.atoms + transit;
+        const circulating = supply - inFlight - pending;
         row.escrow = escrow.toString();
-        row.inTransit = transit.toString();
-        row.inFlight = inFlight.toString();
-        if (supply - inFlight - pending > escrow) {
-          breach(m.assetId, "escrow", `circulating ${supply - inFlight}${bo ? " outside burn-only batches" : ""} exceeds escrow ${escrow}`);
+        row.escrowSource = "chain";
+        row.escrowSources = backing.sources;
+        row.circulating = circulating.toString();
+        if (circulating > escrow) {
+          breach(
+            m.assetId,
+            "escrow",
+            `circulating ${circulating}${bo ? " outside burn-only batches" : ""} exceeds on-chain unreserved backing ${escrow}`
+          );
         }
       }
       report[key] = row;
     }
     this._suspect = seenNow;
     this.invariantReport = { at: new Date().toISOString(), assets: report };
+  }
+
+  /** What the source chains actually hold for mapping `m` right now, in
+   *  the asset's atoms: { atoms, sources: { tokenKey: { units, from } } }.
+   *
+   *  Ethereum: the unreserved balance across every watched vault. Solana: the
+   *  treasury plus every wrap address a deposit has funded (a deposit is
+   *  minted before it is swept, and is backing either way). A source on a
+   *  chain this daemon has no connection to falls back to its escrow ledger,
+   *  marked as such, rather than reading as empty. Throws when a chain read
+   *  fails, so the caller never judges a partial sum. `reads` memoizes the
+   *  reads of one pass. */
+  async onChainBacking(m, reads = new Map()) {
+    const memo = (k, fn) => {
+      if (!reads.has(k)) reads.set(k, fn());
+      return reads.get(k);
+    };
+    const solLabel = this.cfg.solChainLabel ?? "solana-devnet";
+    let atoms = 0n;
+    const sources = {};
+    for (const src of Object.values(sourcesOf(m))) {
+      let units;
+      let from = "chain";
+      if (this.cfg.ethChainId !== undefined && String(src.chainId) === String(this.cfg.ethChainId)) {
+        const token = src.token === "eth" || src.tokenKey?.endsWith(":eth") ? "eth" : src.token;
+        units = await memo(`eth:${String(token).toLowerCase()}`, () => this.eth.escrowBalance(token));
+      } else if (src.chainId === solLabel && this.sol) {
+        units = await memo(`sol:${src.token}`, () => this.solBackingUnits(src));
+      } else if (src.escrowedUnits !== undefined) {
+        units = BigInt(src.escrowedUnits);
+        from = "ledger";
+      } else {
+        throw new Error(`no connection to ${src.chainId}, where ${src.tokenKey} is escrowed`);
+      }
+      atoms += unitsToAtoms(units, src.decimals, m.precision);
+      sources[src.tokenKey] = { units: units.toString(), from };
+    }
+    return { atoms, sources };
+  }
+
+  /** What the Solana leg holds of source `src`, in base units: the treasury
+   *  and every wrap address a deposit has funded. An address no longer
+   *  watched is not swept or scanned any more, so its balance is read at most
+   *  every `invariantIdleIntentMs` (ten minutes by default). */
+  async solBackingUnits(src) {
+    await this.sol.ensureCluster?.();
+    const read = (owner) => this.sol.escrowBalance(owner, src.token, src.tokenProgram ?? null);
+    let total = await read(this.sol.treasury.address);
+    const intents = this.state.data.solWrapIntents ?? {};
+    const idleMs = this.cfg.invariantIdleIntentMs ?? 600_000;
+    this._idleIntentReads ??= new Map();
+    for (const [address, intent] of Object.entries(intents)) {
+      if (!this.solIntentFunded(address)) continue;
+      if (this.solIntentWatched(address, intent)) {
+        total += await read(address);
+        continue;
+      }
+      const k = `${address}:${src.token}`;
+      const hit = this._idleIntentReads.get(k);
+      if (hit && Date.now() - hit.at < idleMs) {
+        total += hit.units;
+        continue;
+      }
+      const units = await read(address);
+      this._idleIntentReads.set(k, { at: Date.now(), units });
+      total += units;
+    }
+    return total;
   }
 
   /** Balances that stop the bridge when they run out, read at most every

@@ -383,9 +383,13 @@ sum over sources of escrowedUnits  (+ USDC in transit over CCTP)
 where circulating atoms is computed from chain data (explicit issuances minus explicit
 burns, section 5.4), not from internal counters. In flight, mint-after-finality and
 burn-before-release ordering guarantee `circulating <= escrow` at every instant. The
-daemon checks the invariant every minute against the chain; a breach seen on two
-consecutive checks halts minting for the asset until an operator clears it, and an escrow
-ledger that would go negative halts payouts too.
+daemon checks the invariant every minute against the chains themselves, not against
+`escrowedUnits`: each vault's balance less what it has reserved for owed, queued and
+cancelled payouts, plus what the Solana treasury and its wrap addresses hold. A breach
+seen on two consecutive checks halts minting for the asset until an operator clears it,
+and an escrow ledger that would go negative on a payout halts payouts too. The ledger
+follows the owner's `Rebalanced`, `RebalancedIn` and `LockedStablecoinBurned` events, so
+it stays accurate after a rebalance or a hand-off burn.
 
 ### 5.3 The Ethereum escrow: `CompagesVault`
 

@@ -352,6 +352,30 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
   // decimal-to-binary step leaves a value like 1.01 a hair under.
   const btcToSats = (btc) => BigInt(Math.round(Number(btc) * 1e8));
 
+  // SBTC the peg service holds for peg-outs it has not released yet, in
+  // satoshis, from its /status: `earmarked_pegout_sbtc` (whole SBTC, like
+  // bridge_sbtc_balance) when it reports one, otherwise the sum of the
+  // unreleased entries of `pending_pegouts` when it lists them. Null when it
+  // reports neither, which the caller treats as nothing earmarked: that is
+  // what the reserve figure assumed before the service could say.
+  function earmarkedPegoutSats(st) {
+    const known = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
+    if (known(st.earmarked_pegout_sbtc)) {
+      const sats = btcToSats(st.earmarked_pegout_sbtc);
+      return sats > 0n ? sats : 0n;
+    }
+    if (Array.isArray(st.pending_pegouts)) {
+      let sats = 0n;
+      for (const p of st.pending_pegouts) {
+        if (!p || p.released === true) continue;
+        const amount = p.amount_sbtc ?? p.amount;
+        if (known(amount) && Number(amount) > 0) sats += btcToSats(amount);
+      }
+      return sats;
+    }
+    return null;
+  }
+
   // A chain id is how the daemon routes; it is not how a person reads a page.
   // The rest of the UI already names chains from config, so anything else that
   // shows a chain to a reader resolves it the same way rather than printing a
@@ -370,7 +394,9 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
   // the source chain and the circulating side from Sequentia means a bug in
   // this daemon surfaces as a discrepancy instead of hiding behind one. It is
   // also the only way to report assets bridged before that counter existed,
-  // which otherwise stay permanently untracked.
+  // which otherwise stay permanently untracked. A vault's figure is what it
+  // holds less what it has reserved for owed, queued and cancelled payouts
+  // (Eth.escrowBalance): those are committed to particular users, not backing.
   //
   // Reads are cached so a page full of open tabs does not become a load
   // generator. The cache alone was not what fixed the Solana 429 though: that
@@ -456,7 +482,11 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
   // when escrow equals users' holdings plus owed plus returned. Every figure
   // the comparison rests on is measured or read from a wallet; one that could
   // not be read leaves the verdict null.
-  const RETURNING = new Set(["new", "awaiting_finality", "halted", "awaiting_liquidity", "releasing", "queued", "release_failed_manual"]);
+  //
+  // A release queued on a vault is not "returning": the vault has already set
+  // it aside (queuedTotal), and that reservation is left out of the escrow
+  // figure, so counting it here as well would charge it twice.
+  const RETURNING = new Set(["new", "awaiting_finality", "halted", "awaiting_liquidity", "releasing", "release_failed_manual"]);
   const DELIVERED = new Set(["minted", "refunded", "refund_discarded", "ignored_unknown_asset"]);
   async function reconcile(m, escrowedAtoms, chainSupply) {
     const out = { bridgeHeldAtoms: null, nodeWalletAtoms: null, leafWalletAtoms: null, owedAtoms: "0", returnedAtoms: "0",
@@ -947,10 +977,21 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
                 // Only subtracted when it is actually known. Treating an
                 // unreadable float as zero would turn every failed read into a
                 // false shortfall, which is the alarm this is fixing.
+                //
+                // Not all of that balance is free, though. SBTC a user has
+                // returned for a peg-out sits with the bridge until the BTC is
+                // released, and that user is still owed: the peg service
+                // earmarks it so it is never recycled. Only the free part is
+                // inventory; the earmarked part stays in circulation, because
+                // the reserve still has to pay it out.
                 if (st.bridge_sbtc_balance !== null && st.bridge_sbtc_balance !== undefined) {
-                  const held = btcToSats(st.bridge_sbtc_balance);
-                  row.issuerHeldAtoms = held.toString();
-                  const circ = supply - held;
+                  const balance = btcToSats(st.bridge_sbtc_balance);
+                  const earmarked = earmarkedPegoutSats(st);
+                  const free = balance > (earmarked ?? 0n) ? balance - (earmarked ?? 0n) : 0n;
+                  row.bridgeSbtcBalanceAtoms = balance.toString();
+                  row.earmarkedPegoutAtoms = earmarked === null ? null : earmarked.toString();
+                  row.issuerHeldAtoms = free.toString();
+                  const circ = supply - free;
                   row.chainCirculatingAtoms = (circ < 0n ? 0n : circ).toString();
                 } else {
                   row.issuerHeldAtoms = null;
