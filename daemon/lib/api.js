@@ -443,35 +443,43 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
   // endpoint throttles getTokenAccountsByOwner so hard it refuses a single cold
   // call, so the fix was to stop making that call at all (see Sol.escrowBalance).
   //
-  // The cache is dropped whenever this daemon itself moves escrow (a deposit
-  // credited, a payout made): a cached pre-release balance set beside a fresh
-  // post-burn supply would overstate backing, the one direction a proof of
-  // reserves must never err in.
+  // The cache is dropped whenever this daemon itself moves escrow or changes
+  // what a vault has set aside (escrowEpoch: a deposit credited, a payout
+  // made, a release or refund queued, cancelled, discarded or executed): a
+  // cached pre-release balance set beside a fresh post-burn supply, or a
+  // balance read before a reservation set beside a liability that already
+  // allows for it, would overstate backing, the one direction a proof of
+  // reserves must never err in. For the same reason a last good answer is
+  // only served in place of a failed read while no such change has happened
+  // since it was read; after one, the read fails rather than pairing an old
+  // balance with the new liability.
   const cache = new Map();
   const ESCROW_TTL_MS = cfg.porCacheMs ?? 60_000;
   let cacheEpoch = 0;
+  const escrowEpoch = () => bridge.escrowEpoch ?? 0;
   async function cached(key, fn) {
-    if ((bridge.escrowEpoch ?? 0) !== cacheEpoch) {
+    if (escrowEpoch() !== cacheEpoch) {
       cache.clear();
-      cacheEpoch = bridge.escrowEpoch ?? 0;
+      cacheEpoch = escrowEpoch();
     }
     const now = Date.now();
     const hit = cache.get(key);
     if (hit?.ok && now - hit.at < ESCROW_TTL_MS) return hit;
+    const epoch = cacheEpoch;
     try {
       const value = await fn();
-      const entry = { ok: true, at: now, value };
-      cache.set(key, entry);
+      const entry = { ok: true, at: now, value, epoch };
+      // A read that spanned a change is not kept: it may be from before it.
+      if (escrowEpoch() === epoch) cache.set(key, entry);
       return entry;
     } catch (e) {
       // Serve the last good answer rather than reporting the reserve as
       // unreadable. A rate-limited poll is not evidence that anything changed,
       // and a page that flickers between a figure and an error teaches the
       // reader to disregard it. Staleness is reported instead, so the reader
-      // knows how old the number is.
-      if (hit?.ok) return { ...hit, staleError: e.message };
-      const entry = { ok: false, at: now, error: e.message };
-      cache.set(key, entry);
+      // knows how old the number is. Not across a change the daemon made.
+      if (hit?.ok && hit.epoch === escrowEpoch()) return { ...hit, staleError: e.message };
+      if (escrowEpoch() === epoch) cache.set(key, { ok: false, at: now, error: e.message, epoch });
       throw e;
     }
   }
@@ -685,7 +693,19 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
     // A CCTP transfer between two of this asset's escrows is burned on
     // one chain before Circle mints it on the other; it still backs the
     // asset. Listed with the burns, so each can be checked on chain.
-    const transit = bridge.cctp?.inTransit(m.assetId) ?? { atoms: 0n, burns: [] };
+    // Net of Circle's fee, and without a transfer already received on
+    // Ethereum (the vault's balance has it): arrivals relayed by anyone are
+    // asked of the transmitter first. When that cannot be read the escrow
+    // is unknown rather than possibly counting the same funds twice.
+    let transit = { atoms: 0n, burns: [] };
+    let inTransitError = null;
+    try {
+      await bridge.cctp?.refreshArrivals?.(m.assetId);
+      transit = bridge.cctp?.inTransit(m.assetId) ?? transit;
+    } catch (e) {
+      inTransitError = e.message;
+      escrowedAtoms = null;
+    }
     if (escrowedAtoms !== null) escrowedAtoms += transit.atoms;
     // An asset an Arca operator serves issuer-operated: before the
     // comparison, the smaller of the units live under its burn-only
@@ -751,10 +771,11 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
       unified: m.unified ?? false,
       sources,
       escrowTracked,
-      escrowSource: escrowTracked ? "chain" : null,
+      escrowSource: escrowedAtoms !== null ? "chain" : null,
       escrowedAtoms: escrowedAtoms === null ? null : escrowedAtoms.toString(),
-      inTransitAtoms: transit.atoms.toString(),
+      inTransitAtoms: inTransitError ? null : transit.atoms.toString(),
       inTransit: transit.burns,
+      inTransitError,
       recentTransfers: bridge.cctp?.recentTransfers(m.assetId) ?? [],
       ledgerCirculatingAtoms: ledger.toString(),
       // The supply the chain reports, as it reports it.
@@ -1000,29 +1021,66 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
         // Assets backed by the same custody pool as a requested one (the same
         // token across the watched vaults, the same Solana mint) are measured
         // too, even when not listed: whether the pool covers the requested
-        // asset depends on what the others claim from it.
+        // asset depends on what the others claim from it. Sharing is
+        // transitive (A shares one pool with B, B another with C: all three
+        // are judged as one group), so the whole connected group is taken
+        // before the answer is cut down to the requested asset. Only the
+        // mappings Bridge.checkInvariants judges take part: a retired one is
+        // still listed when asked for, but never claims from a pool, whether
+        // one asset is asked for or all of them.
         const poolKeysOf = ([key, m]) => Object.values(sourcesOf(m)).map((s) => poolKeyOf(s, key));
-        const wantedPools = new Set(wanted.flatMap(poolKeysOf));
-        const measured = all.filter((e) => wanted.includes(e) || (!e[1].retired && poolKeysOf(e).some((k) => wantedPools.has(k))));
-        const rows = new Map();
-        for (const [key, m] of measured) rows.set(key, await porRow(key, m));
+        const active = all.filter(([, m]) => !m.retired);
+        const pooled = new Set();
+        const reached = new Set();
+        let frontier = wanted.filter(([, m]) => !m.retired);
+        while (frontier.length) {
+          for (const e of frontier) {
+            pooled.add(e);
+            for (const k of poolKeysOf(e)) reached.add(k);
+          }
+          frontier = active.filter((e) => !pooled.has(e) && poolKeysOf(e).some((k) => reached.has(k)));
+        }
+        const measured = all.filter((e) => wanted.includes(e) || pooled.has(e));
+        // Every row is measured within one escrowEpoch: a reservation the
+        // daemon applied part-way (a release queued, a refund discarded)
+        // could pair a balance read before it with a liability computed
+        // after. Measured again once if so; if it moved again, no verdict.
+        let rows;
+        for (let attempt = 0; ; attempt++) {
+          const epoch = escrowEpoch();
+          rows = new Map();
+          for (const [key, m] of measured) rows.set(key, await porRow(key, m));
+          if (escrowEpoch() === epoch) break;
+          if (attempt >= 1) {
+            for (const row of rows.values()) {
+              row.backed = null;
+              row.measurementError = "vault reservations changed while the reserve was being measured; measure again";
+            }
+            break;
+          }
+        }
         // Each asset is judged on its own above; assets sharing a pool are
         // also judged together, the pool counted once (aggregatePools, as in
         // Bridge.checkInvariants). A group that is short makes each of its
         // assets unbacked; a group that could not be measured makes a
         // backed verdict unknown.
         const groups = aggregatePools(
-          [...rows.entries()].map(([key, row]) => ({
-            id: key,
-            precision: row.precision,
-            liabilityAtoms: row.backed === null || row.liabilityAtoms === null ? null : BigInt(row.liabilityAtoms),
-            extraBackingAtoms: BigInt(row.inTransitAtoms ?? "0"),
-            pools: row.sources.map((src) => ({
-              key: src.pool,
-              units: src.escrowedUnits === null ? null : BigInt(src.escrowedUnits),
-              decimals: src.decimals,
-            })),
-          }))
+          measured
+            .filter((e) => pooled.has(e))
+            .map(([key]) => {
+              const row = rows.get(key);
+              return {
+                id: key,
+                precision: row.precision,
+                liabilityAtoms: row.backed === null || row.liabilityAtoms === null ? null : BigInt(row.liabilityAtoms),
+                extraBackingAtoms: BigInt(row.inTransitAtoms ?? "0"),
+                pools: row.sources.map((src) => ({
+                  key: src.pool,
+                  units: src.escrowedUnits === null ? null : BigInt(src.escrowedUnits),
+                  decimals: src.decimals,
+                })),
+              };
+            })
         );
         for (const g of groups) {
           for (const id of g.ids) {

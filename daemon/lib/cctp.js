@@ -209,6 +209,11 @@ export class Cctp {
     const treasury = sol.treasury;
     const eventKp = eventDataKeypair(sol.masterSeed, rec.eventIndex);
     const bh = await sol.latestBlockhash();
+    // The most Circle may keep of it, recorded with the burn: until the
+    // attestation says what it kept (feeExecuted), the arrival is counted
+    // net of this (inTransit).
+    const maxFee = cctpMaxFeeUnits(rec.amount, configuredCctpConsolidateMaxFeeBps(this.cfg));
+    rec.maxFee = maxFee.toString();
     const ix = depositForBurnWithHookIx({
       owner: treasury.address,
       ownerTokenAccount: rec.sourceAta,
@@ -216,7 +221,7 @@ export class Cctp {
       destinationDomain: DOMAIN.ethereum,
       mintRecipient: rec.vault,
       destinationCaller: rec.viaVault ? rec.vault : null,
-      maxFee: cctpMaxFeeUnits(rec.amount, configuredCctpConsolidateMaxFeeBps(this.cfg)),
+      maxFee,
       minFinalityThreshold: FINALITY.standard,
       hookData: "compages:rebalance",
       messageSentEventData: eventKp,
@@ -655,17 +660,65 @@ export class Cctp {
     return false;
   }
 
-  /** Atoms of `assetId` burned on one chain and not yet minted on the other.
-   *  Also lists the burns, so a reader can check each one on chain. */
+  /** What a consolidation delivers to the vault, in units: the amount
+   *  burned less what Circle kept (feeExecuted, once the attestation says),
+   *  or less the most it could keep (the burn's maxFee) until then. */
+  netUnits(r) {
+    const gross = BigInt(r.amount);
+    let fee = 0n;
+    if (r.feeExecuted !== undefined && r.feeExecuted !== null) fee = BigInt(r.feeExecuted);
+    else if (r.maxFee !== undefined && r.maxFee !== null) fee = BigInt(r.maxFee);
+    else if (this.cfg) fee = cctpMaxFeeUnits(gross, configuredCctpConsolidateMaxFeeBps(this.cfg));
+    return fee >= gross ? 0n : gross - fee;
+  }
+
+  /** Whether a consolidation is known to have reached Ethereum: its
+   *  RebalancedIn was indexed on the vault (`rebalancedIn`), or its
+   *  message's nonce was seen consumed on the transmitter (`nonceUsedAt`).
+   *  Its funds are then in the vault's balance and no longer in transit. */
+  arrived(r) {
+    return Boolean(r.rebalancedIn || r.nonceUsedAt);
+  }
+
+  /** Atoms of `assetId` burned on one chain and not yet minted on the other,
+   *  net of Circle's fee. A transfer whose arrival is already known
+   *  (arrived) is not counted: the vault's balance has it. Also lists the
+   *  burns, so a reader can check each one on chain. Call refreshArrivals
+   *  first to learn of arrivals relayed by someone else. */
   inTransit(assetId) {
     let atoms = 0n;
     const burns = [];
     for (const r of Object.values(this.records)) {
       if (r.assetId !== assetId || !["attesting", "relaying"].includes(r.stage)) continue;
-      atoms += unitsToAtoms(r.amount, r.decimals ?? 6, r.precision ?? 6);
-      burns.push({ id: r.id, amount: r.amount, solanaBurn: r.burn?.signature ?? null, stage: r.stage });
+      if (this.arrived(r)) continue;
+      const net = this.netUnits(r);
+      atoms += unitsToAtoms(net, r.decimals ?? 6, r.precision ?? 6);
+      burns.push({
+        id: r.id,
+        amount: r.amount,
+        netAmount: net.toString(),
+        feeExecuted: r.feeExecuted ?? null,
+        solanaBurn: r.burn?.signature ?? null,
+        stage: r.stage,
+      });
     }
     return { atoms, burns };
+  }
+
+  /** Ask the transmitter whether each attested consolidation of `assetId`
+   *  not yet known to have arrived has had its nonce consumed (relayed by
+   *  anyone), and mark those that have, so inTransit stops counting what the
+   *  vault already holds. Throws when the transmitter cannot be read: a
+   *  transfer that may have landed cannot be counted as in transit. */
+  async refreshArrivals(assetId) {
+    for (const r of Object.values(this.records)) {
+      if (r.assetId !== assetId || r.stage !== "relaying" || !r.nonce || this.arrived(r)) continue;
+      if (!this.transmitter) throw new Error(`cctp ${r.id}: no message transmitter to check its arrival against`);
+      if ((await this.transmitter.usedNonces(r.nonce)) !== 0n) {
+        r.nonceUsedAt = new Date().toISOString();
+        this.bridge.state.save();
+      }
+    }
   }
 
   /** Consolidations of `assetId` still in flight or finished within

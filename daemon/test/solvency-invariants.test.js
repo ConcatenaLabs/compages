@@ -13,6 +13,8 @@ import { Bridge, tokenKeyOf } from "../lib/bridge.js";
 import { Eth } from "../lib/eth.js";
 import { startApi } from "../lib/api.js";
 import { b58encode } from "../lib/sol.js";
+import { Cctp } from "../lib/cctp.js";
+import { reserveView } from "../../web/reserves.js";
 
 const CHAIN = 11155111;
 const VAULT_A = "0x" + "a1".repeat(20);
@@ -953,9 +955,12 @@ test("a redemption settled before burns waited for a block is counted only once 
   b.state.data.solRedemptions = {
     s1: { key: "s1", assetId: ASSET, sats: "40", status: "done", destroyTxid: "cd".repeat(32), destroyConfirmedAt: "2026-01-01T00:00:00Z", destroyFinalAt: "2026-01-01T01:00:00Z" },
   };
+  // Made final before the depth was kept: checked once, then remembered.
+  seq.txs["cd".repeat(32)] = { wallet: true, confirmations: 10 };
   // In the mempool still: not counted, said once.
   seq.txs[legacy] = { wallet: true, confirmations: 0, mempool: true };
   assert.equal(await b.burnedAtoms(ASSET), 40n);
+  assert.equal(b.state.data.solRedemptions.s1.destroyFinalDepth, 10);
   assert.equal(await b.burnedAtoms(ASSET), 40n);
   assert.equal(b.lines.filter((l) => /is not in a block; not counted as destroyed/.test(l)).length, 1);
   // Evicted and unknown to the wallet: still not counted.
@@ -1784,4 +1789,472 @@ test("the documentation describes the paid-not-burned allowance, shared pools, p
   assert.match(readme, /\| `destroyConfirmations`, `destroyFinalConfirmations` \|/, "both are in the configuration reference");
   const api = fs.readFileSync(new URL("../lib/api.js", import.meta.url), "utf8");
   assert.doesNotMatch(api, /a redemption is burned before it is released/);
+});
+
+// ================== shared pools are followed transitively, retired excluded
+
+const USDT = "0x" + "55".repeat(20);
+const USDT_KEY = tokenKeyOf(CHAIN, USDT);
+const ASSET3 = "cc".repeat(32);
+const ASSET4 = "dd".repeat(32);
+
+/** A chain of three assets: A draws on USDC, B on USDC and USDT, C on USDT.
+ *  The vaults hold 100 of each; each asset owes 100. */
+function chainOfThree() {
+  const v = fakeVault(VAULT_A);
+  const eth = fakeEth([{ address: VAULT_A, contract: v }], { [VAULT_A]: { [USDC]: 100, [USDT]: 100 } });
+  const a = plainMapping({ precision: 6, mintedSats: "100" });
+  const bMap = {
+    tokenKey: "unified:USDX",
+    unified: true,
+    assetId: ASSET2,
+    symbol: "USDX",
+    precision: 6,
+    mintedSats: "100",
+    sources: {
+      [USDC_KEY]: { tokenKey: USDC_KEY, chainId: CHAIN, token: USDC, decimals: 6, escrowedUnits: "0" },
+      [USDT_KEY]: { tokenKey: USDT_KEY, chainId: CHAIN, token: USDT, decimals: 6, escrowedUnits: "0" },
+    },
+  };
+  const c = { ...plainMapping({ precision: 6, mintedSats: "100" }), tokenKey: USDT_KEY, token: USDT, assetId: ASSET3, symbol: "USDT" };
+  const b = bridge({ eth, mappings: { A: a, B: bMap, C: c } });
+  b.chainSupplyAtoms = async () => 100n;
+  return { b, eth };
+}
+
+test("/api/por?asset= follows shared pools transitively before cutting the answer down", async (t) => {
+  // Alone, A and B fit USDC and USDT (200 owed against 200); only with C,
+  // which shares USDT with B and nothing with A, is the group short: 300
+  // against 200. Asked for A, the daemon must still measure C.
+  const { b, eth } = chainOfThree();
+  const api = await listen({ ethChainId: CHAIN }, eth, walletSeq(0), b.state, b);
+  t.after(api.close);
+  const one = (await (await fetch(`${api.url}/api/por?asset=${ASSET}`)).json()).assets;
+  assert.equal(one.length, 1, "only the asset asked for is listed");
+  assert.equal(one[0].assetId, ASSET);
+  assert.equal(one[0].escrowedAtoms, "100", "alone it looks covered");
+  assert.deepEqual(one[0].sharedPool.assets, [ASSET, ASSET2, ASSET3]);
+  assert.deepEqual(one[0].sharedPool.pools, [`${CHAIN}:${USDC}`, `${CHAIN}:${USDT}`].sort());
+  assert.equal(one[0].sharedPool.liability, "300");
+  assert.equal(one[0].sharedPool.backing, "200");
+  assert.equal(one[0].backed, false);
+  // The same verdict as for every asset unfiltered, and as the invariant's.
+  const all = (await (await fetch(`${api.url}/api/por`)).json()).assets;
+  assert.deepEqual(all.find((r) => r.assetId === ASSET).sharedPool, one[0].sharedPool);
+  await b.checkInvariants();
+  assert.deepEqual(b.invariantReport.pools.map((g) => [g.ids, g.liability, g.backing, g.short]), [[["A", "B", "C"], "300", "200", true]]);
+});
+
+test("a retired mapping claims from no pool in /api/por, asked for or not, as in the invariant", async (t) => {
+  // An old asset kept with `retired` set still names the USDC pool. Counted,
+  // it would make the live asset look short: 200 owed against 150.
+  const v = fakeVault(VAULT_A);
+  const eth = fakeEth([{ address: VAULT_A, contract: v }], { [VAULT_A]: { [USDC]: 150 } });
+  const live = plainMapping({ precision: 6, mintedSats: "100" });
+  const old = plainMapping({ assetId: ASSET4, precision: 6, mintedSats: "100", retired: { note: "before the reset", at: "2026-01-01T00:00:00Z" } });
+  const b = bridge({ eth, mappings: { live, old } });
+  b.chainSupplyAtoms = async () => 100n;
+  const api = await listen({ ethChainId: CHAIN }, eth, walletSeq(0), b.state, b);
+  t.after(api.close);
+  const all = (await (await fetch(`${api.url}/api/por`)).json()).assets;
+  assert.equal(all.length, 2, "the retired asset is still listed");
+  const liveRow = all.find((r) => r.assetId === ASSET);
+  assert.equal(liveRow.backed, true);
+  assert.equal(liveRow.sharedPool, undefined, "no group: the retired mapping is not in it");
+  assert.ok(all.find((r) => r.assetId === ASSET4).retired);
+  const one = (await (await fetch(`${api.url}/api/por?asset=${ASSET}`)).json()).assets;
+  assert.deepEqual([one.length, one[0].backed, one[0].sharedPool], [1, true, undefined]);
+  const asked = (await (await fetch(`${api.url}/api/por?asset=${ASSET4}`)).json()).assets;
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0].sharedPool, undefined, "asked for, a retired asset still pulls nothing into a group");
+  await b.checkInvariants();
+  await b.checkInvariants();
+  assert.deepEqual(b.invariantReport.pools, []);
+  assert.deepEqual(b.state.data.halted, {});
+});
+
+// ============== cancelled payouts are followed until the vault settles them
+
+/** A version-3 vault whose queue entry for each id is `states[id]`
+ *  (1 queued, 2 cancelled, 3 executed, 4 discarded). */
+function queueEth(states, { executeAfter = 1_900_000_000 } = {}) {
+  const vault = {
+    queuedRelease: async (id) => ({ state: states[id], executeAfter }),
+    processedRedemptions: async () => true,
+    filters: new Proxy({}, { get: (_, name) => (...args) => ({ name, args }) }),
+    queryFilter: async (f) => (f.name === "Released" || f.name === "Refunded" ? [{ transactionHash: "0xexecuted" }] : []),
+  };
+  return {
+    vault,
+    vaultFor: () => vault,
+    vaultVersion: async () => 3,
+    provider: { getBlockNumber: async () => 100, getBlock: async () => ({ timestamp: 0 }) },
+  };
+}
+
+test("a cancelled release is read again until the vault discards it, then no longer allowed for", async () => {
+  const states = { "0xr": 2 };
+  const m = plainMapping({ precision: 6, mintedSats: "1000" });
+  const b = bridge({ eth: queueEth(states), mappings: { [USDC_KEY]: m } });
+  const rec = {
+    key: "r", assetId: ASSET, sats: "300", amountUnits: "300", tokenKey: USDC_KEY, status: "release_cancelled",
+    redemptionId: "0xr", queuedBlock: 90, payoutConfirmedAt: "2026-01-01T00:00:00Z",
+  };
+  b.state.data.redemptions.r = rec;
+  assert.equal((await b.liabilityOf(m, 1000n)).paidNotBurnedAtoms, 300n, "cancelled: still set aside on the vault");
+  // Still cancelled: nothing changes, nothing is logged again and again.
+  await b.retryRedemptions();
+  await b.retryRedemptions();
+  assert.equal(rec.status, "release_cancelled");
+  assert.equal(b.escrowEpoch ?? 0, 0);
+  assert.deepEqual(b.lines, []);
+  // The owner discards it: cancelledTotal is released into the free balance.
+  states["0xr"] = 4;
+  await b.retryRedemptions();
+  assert.equal(rec.status, "release_discarded");
+  assert.equal(rec.payoutConfirmedAt, undefined, "never paid");
+  assert.equal(b.payoutEstablished(rec), false);
+  const L = await b.liabilityOf(m, 1000n);
+  assert.equal(L.paidNotBurnedAtoms, 0n);
+  assert.equal(L.liabilityAtoms, 1000n);
+  assert.equal(b.escrowEpoch, 1, "the reserve's cached balances are dropped");
+  // Terminal: not read again.
+  await b.retryRedemptions();
+  assert.equal(b.escrowEpoch, 1);
+});
+
+test("a cancelled release the owner reinstates is queued again; one executed is released", async () => {
+  const states = { "0xa": 1, "0xb": 3 };
+  const m = plainMapping({ precision: 6, mintedSats: "1000" });
+  const b = bridge({ eth: queueEth(states), mappings: { [USDC_KEY]: m } });
+  const a = { key: "a", assetId: ASSET, sats: "10", amountUnits: "10", tokenKey: USDC_KEY, status: "release_cancelled", redemptionId: "0xa" };
+  b.state.data.redemptions.a = a;
+  await b.retryRedemptions();
+  assert.equal(a.status, "queued");
+  assert.equal(a.executeAfter, new Date(1_900_000_000 * 1000).toISOString());
+  assert.ok(b.payoutEstablished(a));
+  const x = { key: "x", assetId: ASSET, sats: "20", amountUnits: "20", tokenKey: USDC_KEY, status: "release_cancelled", redemptionId: "0xb", queuedBlock: 5 };
+  assert.equal(await b.reconcileCancelled(x, b.eth.vault, "0xb", "release", "x"), true);
+  assert.equal(x.status, "released");
+  assert.equal(x.releaseTxHash, "0xexecuted");
+});
+
+test("a cancelled refund is read again until the vault discards it, and /api/por stops counting it as set aside", async (t) => {
+  // The refund of 50 is cancelled on the vault: 50 of its 1050 is set
+  // aside. The owner discards it: the 50 is free again, and the deposit's
+  // refund is no longer reported as reserved.
+  const cancelled = { [USDC.toLowerCase()]: 50 };
+  const v = fakeVault(VAULT_A, { cancelled });
+  const eth = fakeEth([{ address: VAULT_A, contract: v }], { [VAULT_A]: { [USDC]: 1050 } });
+  const states = { "0xf": 2 };
+  const q = queueEth(states);
+  eth.vaultFor = q.vaultFor;
+  eth.vaultVersion = q.vaultVersion;
+  const b = bridge({ eth, mappings: { [USDC_KEY]: plainMapping({ precision: 6, mintedSats: "1000" }) }, cfg: { porCacheMs: 3_600_000 } });
+  const dep = { nonce: 7, key: "7", assetId: ASSET, sats: "50", amountUnits: "50", status: "refund_cancelled", refundIdHex: "0xf", queuedBlock: 80 };
+  b.state.data.deposits = { 7: dep };
+  b.chainSupplyAtoms = async () => 1000n;
+  const api = await listen({ ethChainId: CHAIN, porCacheMs: 3_600_000 }, eth, walletSeq(0), b.state, b);
+  t.after(api.close);
+  let row = (await (await fetch(`${api.url}/api/por`)).json()).assets[0];
+  assert.equal(row.escrowedAtoms, "1000");
+  assert.equal(row.reconciliation.reservedRefundAtoms, "50");
+  await b.processRefunds();
+  assert.equal(dep.status, "refund_cancelled", "still cancelled: left as it is");
+  states["0xf"] = 4;
+  cancelled[USDC.toLowerCase()] = 0;
+  await b.processRefunds();
+  assert.equal(dep.status, "refund_discarded");
+  row = (await (await fetch(`${api.url}/api/por`)).json()).assets[0];
+  assert.equal(row.escrowedAtoms, "1050", "read again, not served from the cache");
+  assert.equal(row.reconciliation.reservedRefundAtoms, "0");
+  assert.equal(row.reconciliation.owedAtoms, "0");
+  assert.equal(row.backed, true);
+});
+
+// ========== CCTP transfers in transit: net of the fee, never counted twice
+
+/** A Cctp over `b`'s state whose transmitter reports `used` nonces. */
+function cctpOver(b, used = new Set(), { fail = null } = {}) {
+  const c = Object.create(Cctp.prototype);
+  c.cfg = {};
+  c.c = {};
+  c.bridge = b;
+  c.asked = [];
+  c.transmitter = {
+    usedNonces: async (n) => {
+      c.asked.push(n);
+      if (fail) throw fail;
+      return used.has(n) ? 1n : 0n;
+    },
+  };
+  b.cctp = c;
+  return c;
+}
+
+const transfer = (id, stage, extra = {}) => ({
+  id, kind: "consolidate", assetId: ASSET, amount: "300", decimals: 6, precision: 6, stage, burn: { signature: `sig-${id}` }, ...extra,
+});
+
+test("inTransit counts what will arrive, net of Circle's fee, and nothing already received on Ethereum", async () => {
+  const b = bridge();
+  const c = cctpOver(b, new Set(["0xn4"]));
+  b.state.data.cctpTransfers = {
+    t1: transfer("t1", "attesting", { maxFee: "3" }), // fee not known yet: at most 3
+    t2: transfer("t2", "relaying", { nonce: "0xn2", feeExecuted: "1" }),
+    t3: transfer("t3", "relaying", { nonce: "0xn3", feeExecuted: "1", rebalancedIn: "0xabc:4" }), // indexed on the vault
+    t4: transfer("t4", "relaying", { nonce: "0xn4", feeExecuted: "2" }), // relayed by someone else
+    t5: transfer("t5", "done", { nonce: "0xn5" }),
+  };
+  await c.refreshArrivals(ASSET);
+  assert.deepEqual(c.asked, ["0xn2", "0xn4"], "only transfers not known to have arrived are asked about");
+  assert.ok(b.state.data.cctpTransfers.t4.nonceUsedAt);
+  const tr = c.inTransit(ASSET);
+  assert.equal(tr.atoms, 297n + 299n);
+  assert.deepEqual(tr.burns.map((x) => [x.id, x.amount, x.netAmount, x.feeExecuted]), [
+    ["t1", "300", "297", null],
+    ["t2", "300", "299", "1"],
+  ]);
+  // Known arrived: never asked again.
+  c.asked.length = 0;
+  await c.refreshArrivals(ASSET);
+  assert.deepEqual(c.asked, ["0xn2"]);
+});
+
+test("an arrival relayed by someone else cannot hide a deficit in the invariant", async () => {
+  // 300 arrived in the vault (someone relayed it) and 200 then left it. The
+  // vault holds 800 of a 1000 liability. Counted again as in transit, the
+  // 300 would cover the hole.
+  const b = invariantBridge({ mappings: { [USDC_KEY]: plainMapping({ precision: 6, mintedSats: "1000" }) }, supply: 1000, escrow: 800 });
+  cctpOver(b, new Set(["0xn"]));
+  b.state.data.cctpTransfers = { t: transfer("t", "relaying", { nonce: "0xn", feeExecuted: "0" }) };
+  await b.checkInvariants();
+  await b.checkInvariants();
+  assert.equal(b.invariantReport.assets[USDC_KEY].inTransit, "0");
+  assert.equal(b.invariantReport.assets[USDC_KEY].escrow, "800");
+  assert.equal(b.state.data.halted[ASSET]?.scope, "mint");
+});
+
+test("a transmitter that cannot be read leaves the backing unjudged, never counted twice", async (t) => {
+  const b = invariantBridge({ mappings: { [USDC_KEY]: plainMapping({ precision: 6, mintedSats: "1000" }) }, supply: 1000, escrow: 800 });
+  cctpOver(b, new Set(), { fail: new Error("rpc down") });
+  b.state.data.cctpTransfers = { t: transfer("t", "relaying", { nonce: "0xn", feeExecuted: "0" }) };
+  await b.checkInvariants();
+  await b.checkInvariants();
+  const row = b.invariantReport.assets[USDC_KEY];
+  assert.equal(row.inTransit, null);
+  assert.match(row.escrowError, /CCTP transfers in transit could not be checked: rpc down/);
+  assert.deepEqual(b.state.data.halted, {});
+
+  const v = fakeVault(VAULT_A);
+  const eth = fakeEth([{ address: VAULT_A, contract: v }], { [VAULT_A]: { [USDC]: 1000 } });
+  const b2 = bridge({ eth, mappings: { [USDC_KEY]: plainMapping({ precision: 6, mintedSats: "1000" }) } });
+  b2.chainSupplyAtoms = async () => 1000n;
+  cctpOver(b2, new Set(), { fail: new Error("rpc down") });
+  b2.state.data.cctpTransfers = { t: transfer("t", "relaying", { nonce: "0xn" }) };
+  const api = await listen({ ethChainId: CHAIN }, eth, walletSeq(0), b2.state, b2);
+  t.after(api.close);
+  const por = (await (await fetch(`${api.url}/api/por`)).json()).assets[0];
+  assert.equal(por.inTransitError, "rpc down");
+  assert.equal(por.inTransitAtoms, null);
+  assert.equal(por.escrowedAtoms, null);
+  assert.equal(por.backed, null);
+});
+
+// =========== a reservation change invalidates the reserve's cached balances
+
+test("every vault outcome of a release or refund moves escrowEpoch", () => {
+  const m = plainMapping();
+  const b = bridge({ mappings: { [USDC_KEY]: m } });
+  const outcomes = [{ queued: 1_900_000_000 }, { cancelled: true }, { discarded: true }, { paid: "0x01" }];
+  let n = 0;
+  for (const o of outcomes) {
+    b.applyReleaseOutcome({ key: "r", assetId: ASSET, amountUnits: "1", tokenKey: USDC_KEY }, o, "r", m);
+    assert.ok(b.escrowEpoch > n, `release ${Object.keys(o)[0]}`);
+    n = b.escrowEpoch;
+    b.applyRefundOutcome({ nonce: 1, refundReason: "test" }, o, "d");
+    assert.ok(b.escrowEpoch > n, `refund ${Object.keys(o)[0]}`);
+    n = b.escrowEpoch;
+  }
+});
+
+/** /api/por over one vault holding 1000 USDC, a supply of 1000 and a
+ *  redemption of 300 about to be queued. `onRead(n)` runs on each balance
+ *  read and may throw. */
+async function reserveRace(t, onRead) {
+  const queued = {};
+  const v = fakeVault(VAULT_A, { queued });
+  const eth = fakeEth([{ address: VAULT_A, contract: v }], { [VAULT_A]: { [USDC]: 1000 } });
+  const m = plainMapping({ precision: 6, mintedSats: "1000" });
+  const b = bridge({ eth, mappings: { [USDC_KEY]: m } });
+  const rec = { key: "q", assetId: ASSET, sats: "300", amountUnits: "300", tokenKey: USDC_KEY, status: "new" };
+  b.state.data.redemptions.q = rec;
+  b.chainSupplyAtoms = async () => 1000n;
+  const queue = () => {
+    queued[USDC.toLowerCase()] = 300;
+    b.applyReleaseOutcome(rec, { queued: 1_900_000_000 }, "q", m);
+  };
+  let reads = 0;
+  const read = eth.vaultHolding;
+  eth.vaultHolding = async (...args) => {
+    const value = await read(...args);
+    await onRead(++reads, queue);
+    return value;
+  };
+  const api = await listen({ ethChainId: CHAIN, porCacheMs: 0 }, eth, walletSeq(0), b.state, b);
+  t.after(api.close);
+  const get = async () => (await (await fetch(`${api.url}/api/por`)).json()).assets[0];
+  return { get, reads: () => reads };
+}
+
+test("a failed refresh after a reservation does not fall back to the balance cached before it", async (t) => {
+  // Read once at 1000 and cached. On the next refresh the release is queued
+  // (300 set aside; the liability drops to 700) and the read fails. The last
+  // good figure, 1000, beside the new liability would read as backed with
+  // 300 to spare that the vault has set aside.
+  let failing = false;
+  const { get } = await reserveRace(t, async (n, queue) => {
+    if (n === 2) {
+      queue();
+      failing = true;
+    }
+    if (failing) throw new Error("rate limited");
+  });
+  const first = await get();
+  assert.deepEqual([first.escrowedAtoms, first.liabilityAtoms, first.backed], ["1000", "1000", true]);
+  const second = await get();
+  assert.equal(second.liabilityAtoms, "700");
+  assert.equal(second.escrowedAtoms, null, "no balance from before the reservation");
+  assert.match(second.sources[0].escrowError, /rate limited/);
+  assert.equal(second.backed, null);
+});
+
+test("a reservation applied while the reserve is measured has it measured again, or left without a verdict", async (t) => {
+  {
+    // Queued during the first read: that read is from before it. Measured
+    // again: 700 free against a liability of 700.
+    const { get, reads } = await reserveRace(t, async (n, queue) => {
+      if (n === 1) queue();
+    });
+    const row = await get();
+    assert.equal(reads(), 2);
+    assert.deepEqual([row.escrowedAtoms, row.liabilityAtoms, row.backed], ["700", "700", true]);
+    assert.equal(row.measurementError, undefined);
+  }
+  {
+    // Reservations that keep moving: no verdict rather than a mixed one.
+    const { get } = await reserveRace(t, async (n, queue) => {
+      queue();
+    });
+    const row = await get();
+    assert.equal(row.backed, null);
+    assert.match(row.measurementError, /changed while the reserve was being measured/);
+  }
+});
+
+// ========= a burn final at one depth is checked again when more is required
+
+test("raising destroyConfirmations above the depth a burn was final at has it checked on chain again", async () => {
+  const { b, m, rec, seq, txid } = await settledBurn();
+  seq.txs[txid].confirmations = 6;
+  await b.reverifyBurns();
+  assert.ok(rec.destroyFinalAt);
+  assert.equal(rec.destroyFinalDepth, 6);
+  // At or below that depth: final, never asked about.
+  b.cfg.destroyConfirmations = 6;
+  seq.calls.length = 0;
+  await b.reverifyBurns();
+  assert.equal(await b.burnedAtoms(ASSET), 100n);
+  assert.equal(seq.calls.length, 0);
+  // Above it: asked again, and still counted while it is in a block.
+  b.cfg.destroyConfirmations = 8;
+  seq.txs[txid].confirmations = 7;
+  await b.reverifyBurns();
+  assert.ok(seq.calls.some(([method]) => method === "gettransaction"));
+  assert.equal(rec.status, "done");
+  assert.equal(b.burnFinal(rec), false);
+  assert.equal(await b.burnedAtoms(ASSET), 100n);
+  // Deep enough for the new rule: final again, at the new depth.
+  seq.txs[txid].confirmations = 8;
+  await b.reverifyBurns();
+  assert.equal(rec.destroyFinalDepth, 8);
+  assert.equal(b.burnFinal(rec), true);
+  // A burn gone from the chain is caught, where before it was never asked
+  // about again.
+  b.cfg.destroyConfirmations = 20;
+  seq.txs[txid] = { wallet: true, confirmations: 0, mempool: false };
+  assert.equal(await b.burnedAtoms(ASSET), 0n);
+  await b.reverifyBurns();
+  assert.equal(rec.status, "destroy_manual");
+  assert.equal(rec.destroyFinalAt, undefined);
+  assert.equal(rec.destroyFinalDepth, undefined);
+  assert.equal(m.mintedSats, "1000");
+});
+
+test("a burn made final before its depth was kept is checked against today's destroyConfirmations", async () => {
+  const legacy = "ef".repeat(32);
+  const { b, seq } = burnBridge({}, { cfg: { destroyConfirmations: 3 } });
+  const rec = { key: "old", assetId: ASSET, sats: "100", status: "done", destroyTxid: legacy, destroyConfirmedAt: "2026-01-01T00:00:00Z", destroyFinalAt: "2026-01-01T01:00:00Z" };
+  b.state.data.redemptions = { old: rec };
+  assert.equal(b.burnFinal(rec), false);
+  seq.txs[legacy] = { wallet: true, confirmations: 2 };
+  assert.equal(await b.burnedAtoms(ASSET), 100n, "in a block: counted");
+  assert.equal(rec.destroyFinalDepth, undefined, "short of 3: not final yet");
+  seq.txs[legacy].confirmations = 9;
+  await b.reverifyBurns();
+  assert.equal(rec.destroyFinalDepth, 9);
+  seq.calls.length = 0;
+  await b.burnedAtoms(ASSET);
+  assert.equal(seq.calls.length, 0);
+});
+
+// ============================================ the reserves page's wording
+
+const fmt = {
+  formatAtoms: (a, p) => (a === null || a === undefined ? null : `${a}@${p}`),
+  formatUnits: (u, d) => (u === null || u === undefined ? null : `${u}@${d}`),
+};
+
+test("the reserves page shows the required backing apart from what is on chain", () => {
+  const v = reserveView(
+    { precision: 6, chainCirculatingAtoms: "1600", chainSupplyAtoms: "1600", liabilityAtoms: "1100", paidNotBurnedAtoms: "500", escrowedAtoms: "1100", backed: true },
+    fmt
+  );
+  assert.equal(v.verdict, "fully backed");
+  assert.equal(v.lines[0], "1600@6 on chain · 1100@6 required backing · 1100@6 locked");
+  assert.ok(v.lines.includes("500@6 of what is on chain is already paid out to redeemers and awaits its burn, so the required backing is 1100@6."));
+  const short = reserveView({ precision: 6, chainCirculatingAtoms: "1000", liabilityAtoms: "1000", escrowedAtoms: "900", backed: false }, fmt);
+  assert.equal(short.verdict, "short: less is locked than its required backing");
+  // A row without a liability (SBTC) keeps the circulating comparison.
+  const sbtc = reserveView({ precision: 8, chainCirculatingAtoms: "5", escrowedAtoms: "4", backed: false }, fmt);
+  assert.equal(sbtc.verdict, "short: less is locked than circulates");
+  assert.equal(sbtc.lines[0], "5@8 on chain · 4@8 locked");
+});
+
+test("the reserves page headlines a shared pool's shortfall when the asset's own funds cover it", () => {
+  const v = reserveView(
+    {
+      precision: 6,
+      chainCirculatingAtoms: "100",
+      liabilityAtoms: "100",
+      escrowedAtoms: "100",
+      backed: false,
+      sharedPool: { pools: ["p"], assets: [ASSET, ASSET2, ASSET3], decimals: 6, liability: "300", backing: "200", backed: false },
+    },
+    fmt
+  );
+  assert.equal(v.verdict, "short: its shared pool is short");
+  assert.equal(
+    v.lines[0],
+    "Shared pool short by 100@6: this asset's 100@6 locked covers its own 100@6 required backing, but the pool also backs " +
+      "2 other assets, and together they require 300@6 against 200@6 locked in it."
+  );
+  // Short on its own as well: the plain verdict, the pool mentioned after.
+  const both = reserveView(
+    { precision: 6, liabilityAtoms: "100", escrowedAtoms: "50", backed: false, sharedPool: { assets: [ASSET, ASSET2], decimals: 6, liability: "200", backing: "50", backed: false } },
+    fmt
+  );
+  assert.equal(both.verdict, "short: less is locked than its required backing");
+  assert.ok(!both.lines[0].startsWith("Shared pool short"));
+  assert.ok(both.lines.some((l) => /also back 1 other asset/.test(l)));
 });

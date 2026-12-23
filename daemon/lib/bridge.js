@@ -868,16 +868,16 @@ export class Bridge {
    *  amount for as long as it is gone. A redemption is settled ("done", with
    *  `destroyTxid`) once its burn is `destroyConfirmations` deep, and from
    *  then on its burn is checked on the node every time it is counted until
-   *  it is `destroyFinalConfirmations` deep (destroyFinalAt): a shallow block
-   *  can still be reorged away, and a burn that left the chain is not counted
-   *  (reverifyBurns re-opens it). A record settled under an older rule, which
-   *  carries no depth at all, is checked the same way. */
+   *  it is final (burnFinal): a shallow block can still be reorged away, and
+   *  a burn that left the chain is not counted (reverifyBurns re-opens it).
+   *  A record settled under an older rule, which carries no depth at all, is
+   *  checked the same way. */
   async burnedAtoms(assetId) {
     let burned = 0n;
     const s = this.state.data;
     for (const rec of [...Object.values(s.redemptions ?? {}), ...Object.values(s.solRedemptions ?? {})]) {
       if (rec.assetId !== assetId || !rec.destroyTxid) continue;
-      if (!rec.destroyFinalAt) {
+      if (!this.burnFinal(rec)) {
         const info = await this.burnTxInfo(rec.destroyTxid);
         this.noteBurnDepth(rec, rec.destroyTxid, info);
         if (!(info.confirmations > 0)) {
@@ -936,6 +936,17 @@ export class Bridge {
     return { state: "absent", ...at };
   }
 
+  /** Whether a settled burn is final, so it is no longer asked about: it
+   *  was recorded final (destroyFinalAt) at a depth (destroyFinalDepth) that
+   *  still meets `destroyConfirmations`. Raising destroyConfirmations above
+   *  that depth makes it checked on chain again, as does a record made final
+   *  before the depth was kept, until it is seen final at today's depths. */
+  burnFinal(rec) {
+    if (!rec.destroyFinalAt) return false;
+    const depth = Number(rec.destroyFinalDepth);
+    return Number.isFinite(depth) && depth >= this.burnDepths().settle;
+  }
+
   /** burnTxInfo's state alone. */
   async burnTxState(txid) {
     return (await this.burnTxInfo(txid)).state;
@@ -954,8 +965,11 @@ export class Bridge {
     if (info.blockheight !== null && info.blockheight !== undefined) rec.destroyBlockHeight = info.blockheight;
     rec.destroyDepth = info.confirmations;
     rec.destroyConfirmedAt ??= new Date().toISOString();
-    if (info.confirmations >= this.burnDepths().final && !rec.destroyFinalAt) {
-      rec.destroyFinalAt = new Date().toISOString();
+    if (info.confirmations >= this.burnDepths().final && !this.burnFinal(rec)) {
+      rec.destroyFinalAt ??= new Date().toISOString();
+      // The depth it was final at: a destroyConfirmations raised above it
+      // later has it checked again (burnFinal).
+      rec.destroyFinalDepth = info.confirmations;
       delete rec.destroyRecovery;
       this.state.save();
       return;
@@ -966,7 +980,9 @@ export class Bridge {
   /** Check every settled burn that is not final yet, and re-open the
    *  redemption of one that is no longer `destroyConfirmations` deep: reorged
    *  out of its block, displaced by a conflict, or settled under a lower
-   *  `destroyConfirmations` than the one now configured. Its supply is put
+   *  `destroyConfirmations` than the one now configured (one already final is
+   *  checked again when destroyConfirmations is raised above the depth it was
+   *  final at, burnFinal). Its supply is put
    *  back in the ledger and its kept signed burn becomes the pending one
    *  again, to be broadcast again, waited for, or (displaced) rebuilt by
    *  destroyRedeemed. A record settled before burns were kept has nothing to
@@ -979,7 +995,7 @@ export class Bridge {
   async reverifyBurnsLocked() {
     const s = this.state.data;
     for (const rec of [...Object.values(s.redemptions ?? {}), ...Object.values(s.solRedemptions ?? {})]) {
-      if (rec.status !== "done" || !rec.destroyTxid || rec.destroyFinalAt) continue;
+      if (rec.status !== "done" || !rec.destroyTxid || this.burnFinal(rec)) continue;
       const txid = rec.destroyTxid;
       let info;
       try {
@@ -1011,7 +1027,9 @@ export class Bridge {
           : "is no longer in a block";
     this.escrowEpoch = (this.escrowEpoch ?? 0) + 1;
     mapping.mintedSats = (BigInt(mapping.mintedSats ?? "0") + BigInt(rec.sats)).toString();
-    for (const k of ["destroyTxid", "destroyConfirmedAt", "destroyBlockHash", "destroyBlockHeight", "destroyDepth"]) delete rec[k];
+    for (const k of ["destroyTxid", "destroyConfirmedAt", "destroyBlockHash", "destroyBlockHeight", "destroyDepth", "destroyFinalAt", "destroyFinalDepth"]) {
+      delete rec[k];
+    }
     rec.destroyReopened = (rec.destroyReopened ?? 0) + 1;
     rec.destroyReopenedAt = new Date().toISOString();
     if (rec.destroyRecovery) {
@@ -2525,7 +2543,7 @@ export class Bridge {
    *  vault's processedRedemptions guard keyed by a deterministic refund id. */
   async processRefunds() {
     for (const dep of Object.values(this.state.data.deposits)) {
-      if (!["refund_pending", "refunding", "refund_queued"].includes(dep.status)) continue;
+      if (!["refund_pending", "refunding", "refund_queued", "refund_cancelled"].includes(dep.status)) continue;
       // Never vault.refund an OFT deposit. The recipient would be the
       // receiver contract, the refund id would be consumed, and the source
       // sender would be left with no record to return the tokens by.
@@ -2539,6 +2557,10 @@ export class Bridge {
       const vault = this.eth.vaultFor(dep.vault);
       const tag = `deposit #${dep.nonce}`;
       try {
+        if (dep.status === "refund_cancelled") {
+          await this.reconcileCancelled(dep, vault, id, "refund", tag);
+          continue;
+        }
         if (dep.status === "refund_queued") {
           await this.driveQueued(dep, vault, id, "refund", tag);
           continue;
@@ -2579,11 +2601,18 @@ export class Bridge {
    *  recipient, who claims it), queued, or cancelled by the guardian. */
   applyReleaseOutcome(rec, o, tag, mapping = null) {
     mapping ??= Object.values(this.state.data.mappings).find((m) => m.assetId === rec.assetId);
+    // Every outcome moves what the vault has set aside (queued, cancelled,
+    // discarded, paid), and with it the liability the reserve is judged by:
+    // a cached balance from before it must not be paired with it.
+    this.escrowEpoch = (this.escrowEpoch ?? 0) + 1;
     delete rec.ethTx;
     delete rec.waiting;
     // Paid, owed, queued or cancelled on the vault: the backing has left the
     // vault's unreserved balance, whatever becomes of the burn that follows.
-    if (!o.discarded) rec.payoutConfirmedAt ??= new Date().toISOString();
+    // Discarded, it is back in that balance and was never paid: no longer
+    // allowed for.
+    if (o.discarded) delete rec.payoutConfirmedAt;
+    else rec.payoutConfirmedAt ??= new Date().toISOString();
     if (o.queued) {
       rec.status = "queued";
       rec.executeAfter = new Date(o.queued * 1000).toISOString();
@@ -2622,6 +2651,9 @@ export class Bridge {
   }
 
   applyRefundOutcome(dep, o, tag) {
+    // Queued, cancelled, discarded or paid: what the vault sets aside for
+    // refunds moves (see applyReleaseOutcome).
+    this.escrowEpoch = (this.escrowEpoch ?? 0) + 1;
     delete dep.ethTx;
     delete dep.waiting;
     if (o.queued && o.block) dep.queuedBlock = o.block;
@@ -2768,6 +2800,24 @@ export class Bridge {
       this.state.save();
       this.log(`${tag}: queued payout not executed: ${rec.waiting}`);
     }
+  }
+
+  /** Follow a payout the vault's guardian cancelled until the vault settles
+   *  it one way or the other. Only the owner can: reinstated, it is queued
+   *  again (and then executed, or cancelled again); discarded, its
+   *  reservation (cancelledTotal) is released into the vault's free balance
+   *  and it can never be paid. Until then it stays cancelled and nothing
+   *  changes. The record follows what the vault reports: a discarded release
+   *  is no longer allowed for as paid, a discarded refund no longer counted
+   *  as set aside, and the reserve's cached balances are dropped
+   *  (applyReleaseOutcome, applyRefundOutcome). Returns whether it moved. */
+  async reconcileCancelled(rec, vault, id, kind, tag) {
+    const o = await this.settledOutcome(vault, id, rec.queuedBlock ?? (kind === "refund" ? rec.refundFromBlock : rec.releaseFromBlock) ?? null);
+    if (o.cancelled) return false;
+    this.log(`${tag}: the vault no longer holds it cancelled (${o.queued ? "reinstated" : o.discarded ? "discarded" : "executed"})`);
+    if (kind === "refund") this.applyRefundOutcome(rec, o, tag);
+    else this.applyReleaseOutcome(rec, o, tag);
+    return true;
   }
 
   /** A payout that was sent and not yet seen to mine. Returns "wait" while it
@@ -3315,7 +3365,7 @@ export class Bridge {
    *  after a payout. */
   async retryRedemptions() {
     const s = this.state.data;
-    const ACTIVE = ["new", "releasing", "release_paused", "queued", "released", "destroy_pending", "destroying"];
+    const ACTIVE = ["new", "releasing", "release_paused", "queued", "release_cancelled", "released", "destroy_pending", "destroying"];
     for (const rec of Object.values(s.redemptions)) {
       if (!ACTIVE.includes(rec.status)) continue;
       const mapping = Object.values(s.mappings).find((m) => m.assetId === rec.assetId);
@@ -3324,7 +3374,10 @@ export class Bridge {
       try {
         const vault = this.eth.vaultFor(rec.vault);
         const id = rec.redemptionId ?? redemptionIdOf(this.cfg.seqChainLabel, rec.txid, rec.vout);
-        if (rec.status === "queued") {
+        if (rec.status === "release_cancelled") {
+          await this.reconcileCancelled(rec, vault, id, "release", tag);
+          if (rec.status !== "released") continue;
+        } else if (rec.status === "queued") {
           await this.driveQueued(rec, vault, id, "release", tag);
           if (rec.status !== "released") continue;
         } else if (["releasing", "release_paused", "new"].includes(rec.status)) {
@@ -4522,7 +4575,9 @@ export class Bridge {
     const tag = `sol redemption ${rec.key}`;
     const vault = this.eth.vaultFor(rec.payVault);
     const id = (rec.redemptionId ??= redemptionIdOf(this.cfg.seqChainLabel, rec.txid, rec.vout));
-    if (rec.status === "queued") {
+    if (rec.status === "release_cancelled") {
+      await this.reconcileCancelled(rec, vault, id, "release", tag);
+    } else if (rec.status === "queued") {
       await this.driveQueued(rec, vault, id, "release", tag);
     } else if (["new", "releasing", "release_paused"].includes(rec.status)) {
       if (await vault.processedRedemptions(id)) {
@@ -4797,7 +4852,11 @@ export class Bridge {
       try {
         if (["awaiting_finality", "awaiting_liquidity", "halted"].includes(rec.status)) {
           await this.handleSolRedemption(rec);
-        } else if (["new", "releasing", "release_paused", "queued", "released", "destroy_pending", "destroying"].includes(rec.status)) {
+        } else if (
+          ["new", "releasing", "release_paused", "queued", "released", "destroy_pending", "destroying"].includes(rec.status) ||
+          // Only a release paid from a vault can be cancelled there.
+          (rec.status === "release_cancelled" && rec.viaCctp)
+        ) {
           const mapping = Object.values(s.mappings).find((m) => m.assetId === rec.assetId);
           if (mapping) await this.releaseSolRedemption(rec, mapping);
         }
@@ -5122,9 +5181,19 @@ export class Bridge {
       if (L.manualAtoms > 0n) row.paidNotBurnedManual = L.manualAtoms.toString();
       row.liabilityAtoms = L.liabilityAtoms.toString();
       // Burned on one chain by CCTP and not yet minted on the other: still
-      // backing, just in transit.
-      const transit = this.cctp?.inTransit(m.assetId).atoms ?? 0n;
-      row.inTransit = transit.toString();
+      // backing, just in transit, net of Circle's fee. A transfer already
+      // received on Ethereum is in the vault's balance and not counted again;
+      // whether one was relayed by someone else is asked of the transmitter
+      // first, and when that cannot be read the backing is not judged.
+      let transit = 0n;
+      let transitError = null;
+      try {
+        await this.cctp?.refreshArrivals?.(m.assetId);
+        transit = this.cctp?.inTransit(m.assetId).atoms ?? 0n;
+      } catch (e) {
+        transitError = e.message;
+      }
+      row.inTransit = transitError ? null : transit.toString();
       const ledgerSources = Object.values(m.sources ?? {});
       if (ledgerSources.length && ledgerSources.every((src) => src.escrowedUnits !== undefined)) {
         let ledgerEscrow = 0n;
@@ -5133,6 +5202,7 @@ export class Bridge {
       }
       let backing = null;
       try {
+        if (transitError) throw new Error(`CCTP transfers in transit could not be checked: ${transitError}`);
         backing = await this.onChainBacking(m, reads, key);
       } catch (e) {
         row.escrowError = e.message;
