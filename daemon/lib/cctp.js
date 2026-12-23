@@ -57,7 +57,7 @@ import {
   FINALITY,
   IRIS_SANDBOX,
 } from "./cctp-sol.js";
-import { sourcesOf, unifiedKeyOf } from "./bridge.js";
+import { sourcesOf, unifiedKeyOf, cctpMaxFeeUnits, configuredCctpConsolidateMaxFeeBps } from "./bridge.js";
 
 /** The CCTP chains the bridge accepts USDC from and pays USDC out to, each
  *  checked on its own chain: the transmitter's localDomain, and Circle's USDC
@@ -216,7 +216,7 @@ export class Cctp {
       destinationDomain: DOMAIN.ethereum,
       mintRecipient: rec.vault,
       destinationCaller: rec.viaVault ? rec.vault : null,
-      maxFee: 0n,
+      maxFee: cctpMaxFeeUnits(rec.amount, configuredCctpConsolidateMaxFeeBps(this.cfg)),
       minFinalityThreshold: FINALITY.standard,
       hookData: "compages:rebalance",
       messageSentEventData: eventKp,

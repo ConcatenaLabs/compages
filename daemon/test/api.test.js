@@ -135,18 +135,106 @@ test("buckets and clients are counted apart", () => {
 test("memory stays bounded under a flood of distinct clients", () => {
   const l = new RateLimiter({ maxKeys: 100 });
   for (let i = 0; i < 1000; i++) l.over(`intent:${i}`, 5);
-  assert.ok(l.hits.size <= 100);
+  // The newest hundred stay, each with the count it earned. A full wipe
+  // would leave one key, or none.
+  assert.equal(l.hits.size, 100);
+  assert.equal(l.hits.has("intent:0"), false);
+  assert.equal(l.hits.has("intent:899"), false);
+  assert.equal(l.hits.get("intent:900").count, 1);
+  assert.equal(l.hits.get("intent:999").count, 1);
+});
+
+test("a new key drops expired windows, then the oldest key, and leaves every other count", () => {
+  const l = new RateLimiter({ maxKeys: 3, windowMs: 1000 });
+  const t0 = 50_000;
+  for (let i = 0; i < 5; i++) {
+    assert.equal(l.over("old", 10, t0), false);
+    assert.equal(l.over("mid", 10, t0), false);
+    assert.equal(l.over("new", 10, t0), false);
+  }
+  assert.equal(l.over("mid", 3, t0), true, "mid is already over its limit");
+  assert.equal(l.hits.get("mid").count, 6);
+  assert.equal(l.over("newbie", 10, t0), false);
+  assert.equal(l.hits.has("old"), false, "only the oldest key is dropped");
+  assert.equal(l.hits.get("mid").count, 6, "a surviving bucket is not reset");
+  assert.equal(l.hits.get("new").count, 5);
+  assert.equal(l.hits.size, 3);
+  assert.equal(l.over("mid", 3, t0), true);
+  assert.equal(l.hits.get("mid").count, 7);
+});
+
+test("refreshing a live key stays in place, and the next insert prunes an expired neighbour", () => {
+  const l = new RateLimiter({ maxKeys: 2, windowMs: 1000 });
+  const t0 = 10_000;
+  assert.equal(l.over("oldest", 5, t0), false);
+  assert.equal(l.over("stale", 5, t0), false);
+  // The window has elapsed. Updating the oldest key must not move it to the
+  // end and must not throw the other key away.
+  assert.equal(l.over("oldest", 5, t0 + 1500), false);
+  assert.equal(l.hits.get("oldest").count, 1);
+  assert.deepEqual([...l.hits.keys()], ["oldest", "stale"]);
+  assert.equal(l.over("third", 5, t0 + 1500), false);
+  assert.equal(l.hits.has("stale"), false, "the expired key is the one removed");
+  assert.equal(l.hits.get("oldest").count, 1, "the refreshed key is kept");
+  assert.equal(l.hits.get("third").count, 1);
+  assert.deepEqual([...l.hits.keys()], ["oldest", "third"]);
+});
+
+test("a repeat inside the window does not evict anyone when the map is full", () => {
+  const l = new RateLimiter({ maxKeys: 2, windowMs: 1000 });
+  assert.equal(l.over("a", 5, 0), false);
+  assert.equal(l.over("b", 5, 0), false);
+  assert.equal(l.over("a", 5, 10), false);
+  assert.deepEqual([...l.hits.keys()], ["a", "b"]);
+  assert.equal(l.hits.get("a").count, 2);
+  assert.equal(l.hits.get("b").count, 1);
+});
+
+test("a maxKeys of zero still admits the newest key and returns", () => {
+  const l = new RateLimiter({ maxKeys: 0, windowMs: 1000 });
+  assert.equal(l.over("a", 1, 0), false);
+  assert.equal(l.over("b", 1, 0), false);
+  assert.equal(l.hits.size, 1);
+  assert.equal(l.hits.has("a"), false);
+  assert.equal(l.hits.get("b").count, 1);
 });
 
 const req = (remoteAddress, xff) => ({ socket: { remoteAddress }, headers: xff === undefined ? {} : { "x-forwarded-for": xff } });
 
 test("the client is the socket peer unless a trusted proxy names it", () => {
   assert.equal(clientIpOf(req("10.0.0.1", "6.6.6.6")), "10.0.0.1", "X-Forwarded-For is ignored by default");
-  assert.equal(clientIpOf(req("127.0.0.1", "6.6.6.6, 10.0.0.1"), true), "6.6.6.6", "the first hop is the client");
+  assert.equal(clientIpOf(req("127.0.0.1", "6.6.6.6, 10.0.0.1"), true), "10.0.0.1", "the proxy-appended hop is the client");
   assert.equal(clientIpOf(req("127.0.0.1", " 6.6.6.6 "), true), "6.6.6.6");
   assert.equal(clientIpOf(req("127.0.0.1", ""), true), "127.0.0.1", "no header: the peer");
   assert.equal(clientIpOf(req("127.0.0.1"), true), "127.0.0.1");
   assert.equal(clientIpOf({ socket: {}, headers: {} }), "unknown");
+  assert.equal(clientIpOf(req("10.1.1.1", " , , "), true), "10.1.1.1", "a header of only commas is absent");
+});
+
+test("X-Forwarded-For is read from the right, skipping the trusted hops", () => {
+  const forwarded = req("127.0.0.1", "spoof, client, proxy1");
+  assert.equal(clientIpOf(forwarded, true), "proxy1", "one trusted hop is the default");
+  assert.equal(clientIpOf(forwarded, true, undefined), "proxy1");
+  assert.equal(clientIpOf(forwarded, true, 1), "proxy1");
+  assert.equal(clientIpOf(forwarded, true, 2), "client");
+  assert.equal(clientIpOf(forwarded, true, "2"), "client", "a numeric string is a hop count");
+  assert.equal(clientIpOf(req("127.0.0.1", "1.1.1.1, 2.2.2.2, 3.3.3.3"), true, 1), "3.3.3.3");
+  assert.equal(clientIpOf(req("127.0.0.1", "left, right"), true, 9), "left", "more hops than entries keeps the leftmost");
+  assert.equal(clientIpOf(req("127.0.0.1", "spoof, real"), true, 0), "real", "fewer than one hop is one hop");
+  assert.equal(clientIpOf(req("127.0.0.1", "spoof, real"), true, -3), "real");
+  assert.equal(clientIpOf(req("127.0.0.1", "spoof, real"), true, "nope"), "real");
+  assert.equal(clientIpOf(req("10.0.0.1", "9.9.9.9, 8.8.8.8"), false, 1), "10.0.0.1", "an untrusted proxy never reads the header");
+  assert.equal(
+    clientIpOf(req("127.0.0.1", "1.2.3.4, 9.9.9.9"), true),
+    clientIpOf(req("127.0.0.1", "5.6.7.8, 9.9.9.9"), true),
+    "a forged left entry does not change the client"
+  );
+  assert.equal(clientIpOf(req("127.0.0.1", " 1.1.1.1 ,, 2.2.2.2 "), true), "2.2.2.2");
+  assert.equal(
+    clientIpOf(req("127.0.0.1", "spoof, 2A01:4F8:C17:1234::9"), true),
+    "2a01:4f8:c17:1234::/64",
+    "the chosen hop is still folded to its /64"
+  );
 });
 
 test("an IPv4-mapped peer is its own client, not a /64", () => {
@@ -238,4 +326,56 @@ test("the heavy-read limit covers health and seqaddress too", async (t) => {
   // The bucket is per client, shared by every heavy read.
   assert.deepEqual(await codes("seqaddress/tb1qexample", 1), [429]);
   assert.equal(addressCalls, 0);
+});
+
+test("intent limits follow the proxy-appended client, not a spoofed left address", async (t) => {
+  let calls = 0;
+  const bridge = {
+    sol: { treasury: { address: "treasury" } },
+    createSolWrapIntent: async () => `addr${++calls}`,
+  };
+  const state = {
+    data: { mappings: {}, deposits: {}, solWrapIntents: {}, solDeposits: {}, redemptions: {}, solRedemptions: {} },
+    save() {},
+  };
+  const post = async (base, xff) =>
+    fetch(`${base}/api/sol/wrap`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": xff },
+      body: JSON.stringify({ seqAddress: "seq1qwrap" }),
+    });
+
+  const trusted = startApi(
+    { apiPort: 0, apiHost: "127.0.0.1", trustProxy: true, trustProxyHops: 2, intentLimitPerHour: 1 },
+    {},
+    {},
+    state,
+    bridge,
+    () => {}
+  );
+  t.after(() => trusted.close());
+  await once(trusted, "listening");
+  const trustedBase = `http://127.0.0.1:${trusted.address().port}`;
+  // hops 2: [spoof, client, proxy] → the client is the middle address.
+  assert.equal((await post(trustedBase, "1.1.1.1, 2.2.2.2, 10.0.0.8")).status, 200);
+  assert.equal((await post(trustedBase, "9.9.9.9, 2.2.2.2, 10.0.0.8")).status, 429);
+  assert.equal(calls, 1, "the second request never reached the bridge");
+  assert.equal((await post(trustedBase, "8.8.8.8, 3.3.3.3, 10.0.0.8")).status, 200);
+  assert.equal(calls, 2);
+
+  calls = 0;
+  const direct = startApi(
+    { apiPort: 0, apiHost: "127.0.0.1", trustProxy: false, intentLimitPerHour: 1 },
+    {},
+    {},
+    state,
+    bridge,
+    () => {}
+  );
+  t.after(() => direct.close());
+  await once(direct, "listening");
+  const directBase = `http://127.0.0.1:${direct.address().port}`;
+  assert.equal((await post(directBase, "1.1.1.1")).status, 200);
+  assert.equal((await post(directBase, "2.2.2.2")).status, 429, "the header is ignored, so both requests are the peer");
+  assert.equal(calls, 1);
 });
