@@ -198,6 +198,7 @@ async function main() {
       ["cctpTransfers", () => cctp.advance()],
       ["cctpInbound", () => cctp.advanceInbound()],
       ["cctpOutbound", () => cctp.advanceOutbound()],
+      ["burnDepth", () => bridge.reverifyBurns()],
       ["invariants", () => bridge.checkInvariants()],
       ["limiters", () => bridge.limiterTick()],
     ],

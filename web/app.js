@@ -3013,6 +3013,18 @@ async function refreshReserves() {
     if (a.earmarkedPegoutAtoms && BigInt(a.earmarkedPegoutAtoms) > 0n) {
       lines.push(`${formatAtoms(a.earmarkedPegoutAtoms, precision)} more is held for peg-outs awaiting their BTC, and counts as circulating.`);
     }
+    // Paid out to redeemers (or set aside for them on a vault) and not yet
+    // burned: still in the supply, no longer the locked funds' to cover.
+    if (a.paidNotBurnedAtoms && BigInt(a.paidNotBurnedAtoms) > 0n && a.liabilityAtoms !== null) {
+      lines.push(
+        `${formatAtoms(a.paidNotBurnedAtoms, precision)} of that is already paid out to redeemers and awaits its burn, ` +
+          `so ${formatAtoms(a.liabilityAtoms, precision)} must be locked.`
+      );
+    }
+    // Locked funds another asset draws on too: judged together.
+    if (a.sharedPool && a.sharedPool.backed === false) {
+      lines.push(`Its locked funds also back ${a.sharedPool.assets.length - 1} other asset(s), and together they claim more than is locked.`);
+    }
     if (a.custody) lines.push(`Reserve held as ${a.custody}.`);
     row.innerHTML =
       `<div class="head"><span class="tick">${escapeHtml(label)}</span><span class="verdict ${vcls}">${escapeHtml(verdict)}</span></div>` +

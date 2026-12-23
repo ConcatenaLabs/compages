@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
-import { tokenKeyOf, sourcesOf, SEQ_MAX_SATS } from "./bridge.js";
+import { tokenKeyOf, sourcesOf, SEQ_MAX_SATS, aggregatePools } from "./bridge.js";
 import { unitsToAtoms } from "./eth.js";
 import { porHistory } from "./porhistory.js";
 import { limiterView } from "./limiter.js";
@@ -345,35 +345,75 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
     return BigInt(stats.issued_amount) - BigInt(stats.burned_amount ?? 0);
   }
 
-  // Whole BTC, as a Bitcoin RPC reports a balance, to satoshis. JSON.parse has
-  // already turned it into a double by the time it arrives, so rounding rather
-  // than truncating is what keeps it exact: every satoshi count a real balance
-  // can hold is far below 2^53 and survives the round trip intact, while the
-  // decimal-to-binary step leaves a value like 1.01 a hair under.
-  const btcToSats = (btc) => BigInt(Math.round(Number(btc) * 1e8));
-
-  // SBTC the peg service holds for peg-outs it has not released yet, in
-  // satoshis, from its /status: `earmarked_pegout_sbtc` (whole SBTC, like
-  // bridge_sbtc_balance) when it reports one, otherwise the sum of the
-  // unreleased entries of `pending_pegouts` when it lists them. Null when it
-  // reports neither, which the caller treats as nothing earmarked: that is
-  // what the reserve figure assumed before the service could say.
-  function earmarkedPegoutSats(st) {
-    const known = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
-    if (known(st.earmarked_pegout_sbtc)) {
-      const sats = btcToSats(st.earmarked_pegout_sbtc);
-      return sats > 0n ? sats : 0n;
-    }
-    if (Array.isArray(st.pending_pegouts)) {
-      let sats = 0n;
-      for (const p of st.pending_pegouts) {
-        if (!p || p.released === true) continue;
-        const amount = p.amount_sbtc ?? p.amount;
-        if (known(amount) && Number(amount) > 0) sats += btcToSats(amount);
+  // Whole BTC, as the peg service reports an amount, to satoshis, exactly,
+  // or null when the value is not an amount: a non-negative decimal with at
+  // most 8 places, as a string or a JSON number. A string is read digit by
+  // digit; a number is read through its shortest decimal form, which is
+  // exactly the digits the service wrote, so 1.01 is 101000000 and never a
+  // hair under it. Booleans, negatives, more than 8 places, and text that is
+  // not a number are refused rather than clamped: a figure the reserve page
+  // cannot read is unknown, never zero.
+  function btcToSats(v) {
+    let str;
+    if (typeof v === "number") {
+      if (!Number.isFinite(v) || v < 0) return null;
+      str = String(v);
+      if (/e/i.test(str)) {
+        str = v.toFixed(8);
+        if (Number(str) !== v) return null;
       }
-      return sats;
+    } else if (typeof v === "string") {
+      str = v.trim();
+    } else {
+      return null;
     }
-    return null;
+    const m = /^(\d+)(?:\.(\d+))?$/.exec(str);
+    if (!m) return null;
+    const frac = (m[2] ?? "").replace(/0+$/, "");
+    if (frac.length > 8) return null;
+    return BigInt(m[1]) * 100_000_000n + BigInt(frac.padEnd(8, "0") || "0");
+  }
+
+  // SBTC the peg service holds for peg-outs it has not released yet, from
+  // its /status: `earmarked_pegout_sbtc` (whole SBTC, like
+  // bridge_sbtc_balance) when it reports one, otherwise the sum of the
+  // unreleased entries of `pending_pegouts`. Returns { status, sats, error }:
+  //
+  //   "absent"    neither field is there: a service that predates earmarks.
+  //               Nothing is known to be earmarked, which is what the reserve
+  //               figure assumed before the service could say.
+  //   "reported"  `sats` is the earmarked amount.
+  //   "invalid"   a field is there but is not what it should be (not an
+  //               amount, not a list, an entry without an amount or with a
+  //               `released` that is not true or false). How much SBTC is
+  //               free is then unknown, and so is the verdict: reading a
+  //               malformed earmark as zero would call every unit the bridge
+  //               holds free and overstate the reserve by the earmark.
+  function earmarkedPegout(st) {
+    const invalid = (error) => ({ status: "invalid", sats: null, error });
+    const hasTotal = st.earmarked_pegout_sbtc !== undefined;
+    const hasList = st.pending_pegouts !== undefined;
+    if (!hasTotal && !hasList) return { status: "absent", sats: null, error: null };
+    if (hasTotal) {
+      const sats = btcToSats(st.earmarked_pegout_sbtc);
+      if (sats === null) return invalid(`earmarked_pegout_sbtc is not an amount (${JSON.stringify(st.earmarked_pegout_sbtc)})`);
+      return { status: "reported", sats, error: null };
+    }
+    if (!Array.isArray(st.pending_pegouts)) return invalid("pending_pegouts is not a list");
+    let sats = 0n;
+    for (const [i, p] of st.pending_pegouts.entries()) {
+      if (!p || typeof p !== "object" || Array.isArray(p)) return invalid(`pending_pegouts[${i}] is not an entry`);
+      if (p.released !== undefined && typeof p.released !== "boolean") {
+        return invalid(`pending_pegouts[${i}].released is not true or false`);
+      }
+      if (p.released === true) continue;
+      const raw = p.amount_sbtc !== undefined ? p.amount_sbtc : p.amount;
+      if (raw === undefined) return invalid(`pending_pegouts[${i}] has no amount`);
+      const a = btcToSats(raw);
+      if (a === null) return invalid(`pending_pegouts[${i}] has an amount that is not one (${JSON.stringify(raw)})`);
+      sats += a;
+    }
+    return { status: "reported", sats, error: null };
   }
 
   // A chain id is how the daemon routes; it is not how a person reads a page.
@@ -483,27 +523,35 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
   // the comparison rests on is measured or read from a wallet; one that could
   // not be read leaves the verdict null.
   //
-  // A release queued on a vault is not "returning": the vault has already set
-  // it aside (queuedTotal), and that reservation is left out of the escrow
-  // figure, so counting it here as well would charge it twice.
+  // What a vault has set aside is left out of the escrow figure (owed,
+  // queued and cancelled payouts: Eth.escrowBalance), so nothing it has set
+  // aside is counted here as well, which would charge it twice. On the
+  // redemption side that is a release queued or cancelled on a vault, or
+  // any redemption the liability calculation (Bridge.liabilityOf) already
+  // counts as paid; on the deposit side, a refund queued or cancelled on a
+  // vault (reported as reservedRefundAtoms).
   const RETURNING = new Set(["new", "awaiting_finality", "halted", "awaiting_liquidity", "releasing", "release_failed_manual"]);
   const DELIVERED = new Set(["minted", "refunded", "refund_discarded", "ignored_unknown_asset"]);
-  async function reconcile(m, escrowedAtoms, chainSupply) {
+  const REFUND_RESERVED = new Set(["refund_queued", "refund_cancelled"]);
+  async function reconcile(m, escrowedAtoms, chainSupply, paid = new Set()) {
     const out = { bridgeHeldAtoms: null, nodeWalletAtoms: null, leafWalletAtoms: null, owedAtoms: "0", returnedAtoms: "0",
-      usersHoldAtoms: null, reconciles: null, unreconciledAtoms: null, leaves: null, error: null };
+      reservedRefundAtoms: "0", usersHoldAtoms: null, reconciles: null, unreconciledAtoms: null, leaves: null, error: null };
     let owed = 0n;
+    let reservedRefunds = 0n;
     for (const d of [...Object.values(state.data.deposits), ...Object.values(state.data.solDeposits ?? {})]) {
       // Owed until delivered: on Sequentia, or as a refund on the source chain.
       if (!d.sats || DELIVERED.has(d.status)) continue;
       if (d.assetId !== m.assetId && bridge.mappingFor?.(bridge.depositTokenKey(d))?.assetId !== m.assetId) continue;
-      owed += BigInt(d.sats);
+      if (REFUND_RESERVED.has(d.status)) reservedRefunds += BigInt(d.sats);
+      else owed += BigInt(d.sats);
     }
     let returned = 0n;
     for (const r of [...Object.values(state.data.redemptions), ...Object.values(state.data.solRedemptions ?? {})]) {
-      if (r.assetId === m.assetId && RETURNING.has(r.status) && r.sats) returned += BigInt(r.sats);
+      if (r.assetId === m.assetId && RETURNING.has(r.status) && r.sats && !paid.has(r)) returned += BigInt(r.sats);
     }
     out.owedAtoms = owed.toString();
     out.returnedAtoms = returned.toString();
+    out.reservedRefundAtoms = reservedRefunds.toString();
     try {
       const b = await seq.call("getbalances");
       const mine = b?.mine ?? {};
@@ -555,6 +603,184 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
       out.error = e.message;
     }
     return out;
+  }
+
+  // The custody pool a source's escrow is read from (Bridge.backingPoolKey):
+  // two mappings with the same key are backed by the same funds.
+  function poolKeyOf(src, mappingKey) {
+    return typeof bridge.backingPoolKey === "function"
+      ? bridge.backingPoolKey(src, mappingKey)
+      : `${src.chainId}:${src.tokenKey}`;
+  }
+
+  // One asset's row of the proof of reserves.
+  async function porRow(mappingKey, m) {
+    // Escrow comes from the source chain, so every asset can be reported,
+    // including those bridged before this daemon kept an escrow counter
+    // at all. The counter is still published beside it: where the two
+    // disagree, that gap is itself the finding, and hiding one of them
+    // would hide it.
+    const rawSources = Object.values(sourcesOf(m));
+    const sources = [];
+    let escrowedAtoms = 0n;
+    let escrowTracked = rawSources.length > 0;
+    for (const s of rawSources) {
+      let units = null;
+      let escrowError = null;
+      let readAt = null;
+      let stale = null;
+      try {
+        const r = await chainEscrowUnits(s);
+        units = r.units;
+        readAt = new Date(r.at).toISOString();
+        stale = r.staleError ?? null;
+      } catch (e) {
+        escrowError = e.message;
+      }
+      // One unreadable source makes the whole total unknown rather than
+      // low. Reporting a partial sum as if it were the reserve would
+      // manufacture a shortfall out of an RPC failure.
+      if (units === null) escrowTracked = false;
+      else escrowedAtoms += unitsToAtoms(units, s.decimals, m.precision);
+      sources.push({
+        tokenKey: s.tokenKey,
+        chainId: s.chainId,
+        chainName: chainNameOf(s.chainId),
+        token: s.token,
+        decimals: s.decimals,
+        escrowedUnits: units === null ? null : units.toString(),
+        // Always read on its chain here: the reserve page never stands a
+        // ledger in for a chain it cannot read (the figure is then null).
+        from: units === null ? null : "chain",
+        pool: poolKeyOf(s, mappingKey),
+        escrowError,
+        readAt,
+        stale,
+        ledgerEscrowedUnits: s.escrowedUnits ?? null,
+      });
+    }
+    if (!escrowTracked) escrowedAtoms = null;
+
+    let chainSupply = null;
+    let chainError = null;
+    try {
+      const supply = await bridge.chainSupplyAtoms(m.assetId);
+      if (supply < 0n) {
+        // More burned than issued is impossible on a chain that can see
+        // the whole history, so this means the history is not visible:
+        // typically an asset issued before a chain reset, whose issuance
+        // no longer exists. Refuse to report a supply rather than report
+        // a negative one.
+        chainError =
+          "more burned than issued is visible for this asset; its issuance is not on this chain " +
+          "(an asset issued before a chain reset will do this)";
+      } else {
+        chainSupply = supply.toString();
+      }
+    } catch (e) {
+      chainError = e.message;
+    }
+
+    const ledger = BigInt(m.mintedSats ?? "0");
+    // A CCTP transfer between two of this asset's escrows is burned on
+    // one chain before Circle mints it on the other; it still backs the
+    // asset. Listed with the burns, so each can be checked on chain.
+    const transit = bridge.cctp?.inTransit(m.assetId) ?? { atoms: 0n, burns: [] };
+    if (escrowedAtoms !== null) escrowedAtoms += transit.atoms;
+    // An asset an Arca operator serves issuer-operated: before the
+    // comparison, the smaller of the units live under its burn-only
+    // sweeps and what its rounds minted less what it burned is deducted
+    // (burnonly.js), each item checked on the node.
+    let burnOnly = null;
+    let burnOnlyDeduct = 0n;
+    let supplyNet = chainSupply;
+    if (bridge.issuerOps?.has(m.assetId)) {
+      try {
+        const bo = await bridge.burnOnly(m.assetId);
+        if (bo.hasTransientError) {
+          burnOnly = {
+            operator: bo.operator,
+            ...burnOnlyJson(bo),
+            error: bo.transientError ?? "burn-only tree verification temporarily unavailable",
+            limiterUnavailable: bo.limiterUnavailable,
+          };
+          supplyNet = null;
+        } else {
+          burnOnly = { operator: bo.operator, ...burnOnlyJson(bo), limiterUnavailable: bo.limiterUnavailable };
+          burnOnlyDeduct = bo.deductAtoms;
+          if (chainSupply !== null) supplyNet = (BigInt(chainSupply) - bo.deductAtoms).toString();
+        }
+      } catch (e) {
+        burnOnly = { error: e.message };
+        supplyNet = null;
+      }
+    }
+    // What escrow must cover (Bridge.liabilityOf, the definition the
+    // supply invariant judges by): the chain's supply, less what burn-only
+    // sweeps deduct, less redemptions whose payout (or the vault's
+    // reservation for it) is established on chain and whose units await
+    // their burn. Those units are still in the supply, in the bridge's
+    // wallet, but their backing has already left the vault's unreserved
+    // balance, so leaving them in would read every queued or owed payout,
+    // and every burn not yet confirmed, as a shortfall. A payout only sent
+    // is not deducted: the vault still holds it.
+    let L = null;
+    if (supplyNet !== null) {
+      L =
+        typeof bridge.liabilityOf === "function"
+          ? await bridge.liabilityOf(m, BigInt(chainSupply), { burnOnlyDeductAtoms: burnOnlyDeduct })
+          : { liabilityAtoms: BigInt(supplyNet), paidNotBurnedAtoms: 0n, releasingAtoms: 0n, manualAtoms: 0n, paid: new Set() };
+    }
+    const liability = L === null ? null : L.liabilityAtoms.toString();
+    // Backing must never be short of the liability. In flight, a deposit is
+    // escrowed before it is minted, so escrow may legitimately EXCEED it
+    // briefly; a redemption is paid out BEFORE its units are burned, which
+    // the liability allows for (above) from the moment the payout is on
+    // chain until the burn is. Anything else short means unbacked units
+    // exist. A verdict is only given when both sides were actually measured.
+    const comparable = escrowedAtoms !== null && liability !== null;
+    // Users hold the supply less what the bridge holds; the bridge's wallet
+    // holds the paid redemptions awaiting their burn, so the raw supply (less
+    // burn-only deductions) is reconciled, not the liability.
+    const reconciliation = await reconcile(m, escrowedAtoms, supplyNet, L?.paid ?? new Set());
+    return {
+      assetId: m.assetId,
+      symbol: m.symbol,
+      ticker: m.contract?.ticker ?? null,
+      precision: m.precision ?? 8,
+      unified: m.unified ?? false,
+      sources,
+      escrowTracked,
+      escrowSource: escrowTracked ? "chain" : null,
+      escrowedAtoms: escrowedAtoms === null ? null : escrowedAtoms.toString(),
+      inTransitAtoms: transit.atoms.toString(),
+      inTransit: transit.burns,
+      recentTransfers: bridge.cctp?.recentTransfers(m.assetId) ?? [],
+      ledgerCirculatingAtoms: ledger.toString(),
+      // The supply the chain reports, as it reports it.
+      chainSupplyAtoms: chainSupply,
+      chainCirculatingAtoms: chainSupply,
+      chainSupplyError: chainError,
+      // What escrow must cover: the chain's supply less burn-only
+      // deductions and less paid redemptions awaiting their burn.
+      liabilityAtoms: liability,
+      paidNotBurnedAtoms: L === null ? null : L.paidNotBurnedAtoms.toString(),
+      releasingAtoms: L === null ? null : L.releasingAtoms.toString(),
+      paidNotBurnedManualAtoms: L === null ? null : L.manualAtoms.toString(),
+      burnOnly,
+      backed: comparable ? escrowedAtoms >= BigInt(liability) : null,
+      // An asset the operator has retired (for example one issued
+      // before a chain reset, whose tokens no longer exist) is listed
+      // with the reason rather than hidden.
+      retired: m.retired ?? null,
+      ledgerMatchesChain: supplyNet === null ? null : ledger === BigInt(supplyNet),
+      // The mint authority: the limiter coin, its state and its limits.
+      mintLimiter: limiterView(m),
+      // What the bridge itself holds of the asset, what it owes to
+      // deposits not delivered yet, and what users hold: escrow is to
+      // equal users' holdings plus what is owed and being returned.
+      reconciliation,
+    };
   }
 
   const server = http.createServer(async (req, res) => {
@@ -769,144 +995,51 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
       if (req.method === "GET" && parts[1] === "por" && parts.length === 2) {
         const only = url.searchParams.get("asset");
         const out = [];
-        for (const m of Object.values(state.data.mappings)) {
-          if (only && m.assetId !== only && m.symbol !== only) continue;
-          // Escrow comes from the source chain, so every asset can be reported,
-          // including those bridged before this daemon kept an escrow counter
-          // at all. The counter is still published beside it: where the two
-          // disagree, that gap is itself the finding, and hiding one of them
-          // would hide it.
-          const rawSources = Object.values(sourcesOf(m));
-          const sources = [];
-          let escrowedAtoms = 0n;
-          let escrowTracked = rawSources.length > 0;
-          for (const s of rawSources) {
-            let units = null;
-            let escrowError = null;
-            let readAt = null;
-            let stale = null;
-            try {
-              const r = await chainEscrowUnits(s);
-              units = r.units;
-              readAt = new Date(r.at).toISOString();
-              stale = r.staleError ?? null;
-            } catch (e) {
-              escrowError = e.message;
-            }
-            // One unreadable source makes the whole total unknown rather than
-            // low. Reporting a partial sum as if it were the reserve would
-            // manufacture a shortfall out of an RPC failure.
-            if (units === null) escrowTracked = false;
-            else escrowedAtoms += unitsToAtoms(units, s.decimals, m.precision);
-            sources.push({
-              tokenKey: s.tokenKey,
-              chainId: s.chainId,
-              chainName: chainNameOf(s.chainId),
-              token: s.token,
-              decimals: s.decimals,
-              escrowedUnits: units === null ? null : units.toString(),
-              escrowError,
-              readAt,
-              stale,
-              ledgerEscrowedUnits: s.escrowedUnits ?? null,
-            });
+        const all = Object.entries(state.data.mappings);
+        const wanted = all.filter(([, m]) => !only || m.assetId === only || m.symbol === only);
+        // Assets backed by the same custody pool as a requested one (the same
+        // token across the watched vaults, the same Solana mint) are measured
+        // too, even when not listed: whether the pool covers the requested
+        // asset depends on what the others claim from it.
+        const poolKeysOf = ([key, m]) => Object.values(sourcesOf(m)).map((s) => poolKeyOf(s, key));
+        const wantedPools = new Set(wanted.flatMap(poolKeysOf));
+        const measured = all.filter((e) => wanted.includes(e) || (!e[1].retired && poolKeysOf(e).some((k) => wantedPools.has(k))));
+        const rows = new Map();
+        for (const [key, m] of measured) rows.set(key, await porRow(key, m));
+        // Each asset is judged on its own above; assets sharing a pool are
+        // also judged together, the pool counted once (aggregatePools, as in
+        // Bridge.checkInvariants). A group that is short makes each of its
+        // assets unbacked; a group that could not be measured makes a
+        // backed verdict unknown.
+        const groups = aggregatePools(
+          [...rows.entries()].map(([key, row]) => ({
+            id: key,
+            precision: row.precision,
+            liabilityAtoms: row.backed === null || row.liabilityAtoms === null ? null : BigInt(row.liabilityAtoms),
+            extraBackingAtoms: BigInt(row.inTransitAtoms ?? "0"),
+            pools: row.sources.map((src) => ({
+              key: src.pool,
+              units: src.escrowedUnits === null ? null : BigInt(src.escrowedUnits),
+              decimals: src.decimals,
+            })),
+          }))
+        );
+        for (const g of groups) {
+          for (const id of g.ids) {
+            const row = rows.get(id);
+            row.sharedPool = {
+              pools: g.pools,
+              assets: g.ids.map((k) => rows.get(k).assetId),
+              decimals: g.decimals,
+              liability: g.liability,
+              backing: g.backing,
+              backed: g.short === null ? null : !g.short,
+            };
+            if (g.short === true) row.backed = false;
+            else if (g.short === null && row.backed === true) row.backed = null;
           }
-          if (!escrowTracked) escrowedAtoms = null;
-
-          let chainSupply = null;
-          let chainError = null;
-          try {
-            const supply = await bridge.chainSupplyAtoms(m.assetId);
-            if (supply < 0n) {
-              // More burned than issued is impossible on a chain that can see
-              // the whole history, so this means the history is not visible:
-              // typically an asset issued before a chain reset, whose issuance
-              // no longer exists. Refuse to report a supply rather than report
-              // a negative one.
-              chainError =
-                "more burned than issued is visible for this asset; its issuance is not on this chain " +
-                "(an asset issued before a chain reset will do this)";
-            } else {
-              chainSupply = supply.toString();
-            }
-          } catch (e) {
-            chainError = e.message;
-          }
-
-          const ledger = BigInt(m.mintedSats ?? "0");
-          // Backing must never be short. In flight, a deposit is escrowed
-          // before it is minted and a redemption is burned before it is
-          // released, so escrow may legitimately EXCEED circulation briefly;
-          // the reverse would mean unbacked units exist. A verdict is only
-          // given when both sides of the comparison were actually measured.
-          // A CCTP transfer between two of this asset's escrows is burned on
-          // one chain before Circle mints it on the other; it still backs the
-          // asset. Listed with the burns, so each can be checked on chain.
-          const transit = bridge.cctp?.inTransit(m.assetId) ?? { atoms: 0n, burns: [] };
-          if (escrowedAtoms !== null) escrowedAtoms += transit.atoms;
-          // An asset an Arca operator serves issuer-operated: before the
-          // comparison, the smaller of the units live under its burn-only
-          // sweeps and what its rounds minted less what it burned is deducted
-          // (burnonly.js), each item checked on the node.
-          let burnOnly = null;
-          let liability = chainSupply;
-          if (bridge.issuerOps?.has(m.assetId)) {
-            try {
-              const bo = await bridge.burnOnly(m.assetId);
-              if (bo.hasTransientError) {
-                burnOnly = {
-                  operator: bo.operator,
-                  ...burnOnlyJson(bo),
-                  error: bo.transientError ?? "burn-only tree verification temporarily unavailable",
-                  limiterUnavailable: bo.limiterUnavailable,
-                };
-                liability = null;
-              } else {
-                burnOnly = { operator: bo.operator, ...burnOnlyJson(bo), limiterUnavailable: bo.limiterUnavailable };
-                if (chainSupply !== null) liability = (BigInt(chainSupply) - bo.deductAtoms).toString();
-              }
-            } catch (e) {
-              burnOnly = { error: e.message };
-              liability = null;
-            }
-          }
-          const comparable = escrowedAtoms !== null && liability !== null;
-          // Users hold what escrow must cover less what the bridge holds.
-          const reconciliation = await reconcile(m, escrowedAtoms, liability);
-          out.push({
-            assetId: m.assetId,
-            symbol: m.symbol,
-            ticker: m.contract?.ticker ?? null,
-            precision: m.precision ?? 8,
-            unified: m.unified ?? false,
-            sources,
-            escrowTracked,
-            escrowSource: escrowTracked ? "chain" : null,
-            escrowedAtoms: escrowedAtoms === null ? null : escrowedAtoms.toString(),
-            inTransitAtoms: transit.atoms.toString(),
-            inTransit: transit.burns,
-            recentTransfers: bridge.cctp?.recentTransfers(m.assetId) ?? [],
-            ledgerCirculatingAtoms: ledger.toString(),
-            chainCirculatingAtoms: chainSupply,
-            chainSupplyError: chainError,
-            // What escrow must cover: the chain's supply, less for an
-            // issuer-operated asset what burnOnly deducts.
-            liabilityAtoms: liability,
-            burnOnly,
-            backed: comparable ? escrowedAtoms >= BigInt(liability) : null,
-            // An asset the operator has retired (for example one issued
-            // before a chain reset, whose tokens no longer exist) is listed
-            // with the reason rather than hidden.
-            retired: m.retired ?? null,
-            ledgerMatchesChain: liability === null ? null : ledger === BigInt(liability),
-            // The mint authority: the limiter coin, its state and its limits.
-            mintLimiter: limiterView(m),
-            // What the bridge itself holds of the asset, what it owes to
-            // deposits not delivered yet, and what users hold: escrow is to
-            // equal users' holdings plus what is owed and being returned.
-            reconciliation,
-          });
         }
+        for (const [key] of wanted) out.push(rows.get(key));
 
         // SBTC belongs on this page. It is the same operator's bridge holding
         // the same kind of promise: every circulating unit backed by a unit
@@ -945,20 +1078,24 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
             row.assetId = st.sbtc_asset ?? null;
             row.custody = st.reserve_custody ?? null;
             // reserve_btc is whole BTC from a Bitcoin wallet, not base units.
-            if (st.reserve_btc !== null && st.reserve_btc !== undefined) {
+            const reserve = st.reserve_btc === null || st.reserve_btc === undefined ? null : btcToSats(st.reserve_btc);
+            if (reserve !== null) {
               row.sources = [{
                 tokenKey: "bitcoin:btc",
                 chainId: "bitcoin",
                 chainName: cfg.btcChainName ?? "Bitcoin testnet4",
                 token: "btc",
                 decimals: 8,
-                escrowedUnits: btcToSats(st.reserve_btc).toString(),
+                escrowedUnits: reserve.toString(),
+                from: "chain",
                 escrowError: null,
                 ledgerEscrowedUnits: null,
               }];
-              row.escrowedAtoms = btcToSats(st.reserve_btc).toString();
+              row.escrowedAtoms = reserve.toString();
               row.escrowTracked = true;
               row.escrowSource = "chain";
+            } else if (st.reserve_btc !== null && st.reserve_btc !== undefined) {
+              row.escrowError = `the peg service reported a reserve that is not an amount (${JSON.stringify(st.reserve_btc)})`;
             }
             if (row.assetId) {
               const supply = await externalChainSupplyAtoms(row.assetId);
@@ -984,12 +1121,33 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
                 // earmarks it so it is never recycled. Only the free part is
                 // inventory; the earmarked part stays in circulation, because
                 // the reserve still has to pay it out.
-                if (st.bridge_sbtc_balance !== null && st.bridge_sbtc_balance !== undefined) {
-                  const balance = btcToSats(st.bridge_sbtc_balance);
-                  const earmarked = earmarkedPegoutSats(st);
-                  const free = balance > (earmarked ?? 0n) ? balance - (earmarked ?? 0n) : 0n;
+                //
+                // An earmark the service reports malformed is not read as
+                // zero: that would call every unit the bridge holds free and
+                // overstate the reserve by exactly the earmark. The verdict
+                // is then unknown (earmarkStatus "invalid", backed null).
+                const balance =
+                  st.bridge_sbtc_balance === null || st.bridge_sbtc_balance === undefined ? null : btcToSats(st.bridge_sbtc_balance);
+                const earmark = earmarkedPegout(st);
+                row.earmarkStatus = earmark.status;
+                if (st.bridge_sbtc_balance !== null && st.bridge_sbtc_balance !== undefined && balance === null) {
+                  row.issuerHeldAtoms = null;
+                  row.chainSupplyError =
+                    `the bridge reported an SBTC balance that is not an amount (${JSON.stringify(st.bridge_sbtc_balance)}), ` +
+                    "so the amount actually in circulation is unknown";
+                } else if (balance !== null && earmark.status === "invalid") {
                   row.bridgeSbtcBalanceAtoms = balance.toString();
-                  row.earmarkedPegoutAtoms = earmarked === null ? null : earmarked.toString();
+                  row.earmarkedPegoutAtoms = null;
+                  row.earmarkError = earmark.error;
+                  row.issuerHeldAtoms = null;
+                  row.chainSupplyError =
+                    `the peg service's peg-out earmarks are malformed (${earmark.error}), ` +
+                    "so how much of the bridge's SBTC is free, and the amount in circulation, is unknown";
+                } else if (balance !== null) {
+                  const earmarked = earmark.sats ?? 0n;
+                  const free = balance > earmarked ? balance - earmarked : 0n;
+                  row.bridgeSbtcBalanceAtoms = balance.toString();
+                  row.earmarkedPegoutAtoms = earmark.sats === null ? null : earmark.sats.toString();
                   row.issuerHeldAtoms = free.toString();
                   const circ = supply - free;
                   row.chainCirculatingAtoms = (circ < 0n ? 0n : circ).toString();

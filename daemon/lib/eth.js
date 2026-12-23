@@ -90,6 +90,7 @@ export const VAULT_ABI = [
 export const OFT_RECEIVER_ABI = [
   "event OftDeposit(uint256 indexed nonce, uint32 indexed srcEid, bytes32 sender, bytes32 guid, uint256 amount)",
   "event OftUnrecognized(uint32 indexed srcEid, bytes32 sender, bytes32 guid, uint256 amount, bytes composeMsg)",
+  "event RebalancedIn(address indexed token, uint256 amount, uint32 indexed sourceDomain, bytes32 sender)",
 ];
 
 const ERC20_ABI = [
@@ -317,16 +318,35 @@ export class Eth {
     };
   }
 
-  /** What one vault holds of `token` (ZeroAddress or "eth" for ether). */
-  async vaultHolding(vault, token) {
+  /** The block every read of one backing measurement is pinned to, as
+   *  `{ blockTag }`, or `{}` when the provider cannot say (a test double
+   *  without getBlockNumber). A balance and a reservation read at different
+   *  blocks can straddle a queued payout executing: the balance read after
+   *  it left beside the reservation read before it was released counts it
+   *  twice against backing, and the other way round not at all, which
+   *  overstates backing by its amount. */
+  async backingSnapshot() {
+    if (typeof this.provider?.getBlockNumber !== "function") return {};
+    const n = await this.provider.getBlockNumber();
+    return Number.isSafeInteger(Number(n)) ? { blockTag: Number(n) } : {};
+  }
+
+  /** The ERC-20 contract a balance is read through. */
+  erc20For(token) {
+    return new ethers.Contract(ethers.getAddress(token), ERC20_BALANCE_ABI, this.provider);
+  }
+
+  /** What one vault holds of `token` (ZeroAddress or "eth" for ether), at
+   *  `blockTag` when given. */
+  async vaultHolding(vault, token, { blockTag } = {}) {
     const addr = await vault.getAddress();
-    if (token === "eth" || token === ethers.ZeroAddress) return BigInt(await this.provider.getBalance(addr));
-    const erc20 = new ethers.Contract(ethers.getAddress(token), ERC20_BALANCE_ABI, this.provider);
-    return BigInt(await erc20.balanceOf(addr));
+    const at = blockTag === undefined ? [] : [blockTag];
+    if (token === "eth" || token === ethers.ZeroAddress) return BigInt(await this.provider.getBalance(addr, ...at));
+    return BigInt(await this.erc20For(token).balanceOf(addr, ...(blockTag === undefined ? [] : [{ blockTag }])));
   }
 
   /** What one vault holds of `token` and how much of it actually backs
-   *  circulating supply: { balance, reserved, unreserved }.
+   *  circulating supply: { balance, reserved, unreserved, blockTag }.
    *
    *  A version-3 vault sets aside amounts already committed to individual
    *  users whose Sequentia side is settled: payouts owed to a recipient that
@@ -334,21 +354,27 @@ export class Eth {
    *  cancelled releases the owner may still reinstate (cancelledTotal). Those
    *  are not free backing, and counting them as such would hide a shortfall of
    *  exactly their size. An older vault has none of these and reserves
-   *  nothing. The unreserved figure never goes below zero. */
-  async vaultBacking(vault, token) {
+   *  nothing. The unreserved figure never goes below zero.
+   *
+   *  The balance and the reservations are read at one block: `blockTag` when
+   *  the caller pins one (escrowBalance pins one for every vault), otherwise
+   *  the block current when this measurement starts. */
+  async vaultBacking(vault, token, { blockTag } = {}) {
+    const snap = blockTag === undefined ? await this.backingSnapshot() : { blockTag };
+    const overrides = snap.blockTag === undefined ? [] : [{ blockTag: snap.blockTag }];
     const native = token === "eth" || token === ethers.ZeroAddress;
-    const balance = await this.vaultHolding(vault, native ? "eth" : token);
+    const balance = await this.vaultHolding(vault, native ? "eth" : token, snap);
     let reserved = 0n;
     if ((await this.vaultVersion(vault)) >= 3) {
       const t = native ? ethers.ZeroAddress : ethers.getAddress(token);
       const [owed, queued, cancelled] = await Promise.all([
-        vault.owedTotal(t),
-        vault.queuedTotal(t),
-        vault.cancelledTotal(t),
+        vault.owedTotal(t, ...overrides),
+        vault.queuedTotal(t, ...overrides),
+        vault.cancelledTotal(t, ...overrides),
       ]);
       reserved = BigInt(owed) + BigInt(queued) + BigInt(cancelled);
     }
-    return { balance, reserved, unreserved: balance > reserved ? balance - reserved : 0n };
+    return { balance, reserved, unreserved: balance > reserved ? balance - reserved : 0n, blockTag: snap.blockTag ?? null };
   }
 
   /** How much of `token` is actually escrowed, in that token's base units:
@@ -366,11 +392,14 @@ export class Eth {
    *  backing and read as a shortfall. What each vault has reserved for owed,
    *  queued or cancelled payouts is left out (see vaultBacking), and each
    *  vault is clamped at zero on its own so one vault's reservations can never
-   *  eat into another's balance. */
+   *  eat into another's balance. Every vault is read at the same block, so a
+   *  payout or a rebalance between two vaults cannot be seen in both or in
+   *  neither. */
   async escrowBalance(token) {
+    const snap = await this.backingSnapshot();
     let total = 0n;
     for (const addr of this.vaultAddresses) {
-      total += (await this.vaultBacking(this.vaults.get(addr), token)).unreserved;
+      total += (await this.vaultBacking(this.vaults.get(addr), token, snap)).unreserved;
     }
     return total;
   }

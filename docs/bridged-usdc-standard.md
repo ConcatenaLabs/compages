@@ -381,15 +381,51 @@ sum over sources of escrowedUnits  (+ USDC in transit over CCTP)
 ```
 
 where circulating atoms is computed from chain data (explicit issuances minus explicit
-burns, section 5.4), not from internal counters. In flight, mint-after-finality and
-burn-before-release ordering guarantee `circulating <= escrow` at every instant. The
-daemon checks the invariant every minute against the chains themselves, not against
-`escrowedUnits`: each vault's balance less what it has reserved for owed, queued and
-cancelled payouts, plus what the Solana treasury and its wrap addresses hold. A breach
-seen on two consecutive checks halts minting for the asset until an operator clears it,
-and an escrow ledger that would go negative on a payout halts payouts too. The ledger
-follows the owner's `Rebalanced`, `RebalancedIn` and `LockedStablecoinBurned` events, so
-it stays accurate after a rebalance or a hand-off burn.
+burns, section 5.4), not from internal counters.
+
+In flight the two sides move at different moments, and the check allows for exactly that
+and no more. A deposit is escrowed before it is minted, so escrow may briefly exceed
+circulation. A redemption runs the other way: the user's USDC.e is returned to the
+bridge's Sequentia wallet, the payout is made from the vault (paid, owed to a recipient
+that refused it, or queued), and only then are the returned units burned. Between the
+payout and the burn's confirmation the units are still in the chain's supply while their
+backing has already left the vault's unreserved balance. Those units are the *paid but
+not yet burned* allowance:
+
+```
+liability  =  chain supply  -  paid but not yet burned
+```
+
+A redemption enters the allowance only once its payout, or the vault's reservation for it,
+is established on chain: queued, cancelled-but-reinstatable, paid (including owed), or paid
+with its burn pending, broadcast, or handed to the operator. A payout only sent is still
+backed by the vault and is not allowed for, so it can never hide a shortfall. The proof of
+payout is kept on the record apart from the burn's progress, so a burn parked for the
+operator stays in the allowance (and is reported apart, as an operational exception). A
+burn counts as destroyed once it is `destroyConfirmations` deep, and is watched until it is
+`destroyFinalConfirmations` deep (default 6), its signed transaction kept until then: if a
+reorg takes it out of its block, the redemption is re-opened, its units go back into the
+liability, and the same transaction is broadcast again.
+
+The daemon checks `liability <= backing` every minute against the chains themselves, not
+against `escrowedUnits`: each vault's balance less what it has reserved for owed, queued
+and cancelled payouts (balance and reservations read at one block), plus what the Solana
+treasury and its wrap addresses hold, plus USDC in transit over CCTP. The reserves report
+(`/api/por`) uses the same liability (`liabilityAtoms`, beside the raw `chainSupplyAtoms`)
+for its `backed` verdict. Assets backed by the same custody pool (one token across the
+watched vaults, or one Solana mint) are also judged together, the pool counted once, so two
+assets cannot each claim the same funds; a short pool fails every asset on it.
+
+Each figure says where it came from: `chain` when every source was read on its chain,
+`ledger` or `mixed` when a source on a chain the daemon has no connection to was taken from
+its `escrowedUnits` instead. With `haltOnUnreadableEscrow` set no such substitute is
+accepted: the source is unreadable, and backing that stays unreadable on two consecutive
+checks halts minting. A breach seen on two consecutive checks halts minting for the asset
+until an operator clears it, and an escrow ledger that would go negative on a payout halts
+payouts too. The ledger follows the owner's `Rebalanced`, `RebalancedIn` (on the vault, and
+on an OFT receiver for operator liquidity) and `LockedStablecoinBurned` events, so it stays
+accurate after a rebalance or a hand-off burn; an arrival is left to the CCTP pipeline only
+when it matches a consolidation the daemon itself started and tracks.
 
 ### 5.3 The Ethereum escrow: `CompagesVault`
 
