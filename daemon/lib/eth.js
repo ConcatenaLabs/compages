@@ -78,6 +78,15 @@ export const VAULT_ABI = [
   "function depositCount() view returns (uint256)",
 ];
 
+// CompagesOftReceiver. The vault's Deposited event names the receiver as
+// `from`; OftDeposit, in the same transaction, names the source chain and the
+// account a return must go back to. OftUnrecognized is an arrival the receiver
+// moved into the vault without a deposit the daemon can mint.
+export const OFT_RECEIVER_ABI = [
+  "event OftDeposit(uint256 indexed nonce, uint32 indexed srcEid, bytes32 sender, bytes32 guid, uint256 amount)",
+  "event OftUnrecognized(uint32 indexed srcEid, bytes32 sender, bytes32 guid, uint256 amount, bytes composeMsg)",
+];
+
 const ERC20_ABI = [
   "function symbol() view returns (string)",
   "function name() view returns (string)",

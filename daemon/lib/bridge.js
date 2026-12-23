@@ -27,7 +27,7 @@ import { amountToSats, satsToAmount } from "./seqrpc.js";
 import { MintLimiter, mintNext } from "./limiter.js";
 import { LeafDeposits } from "./leaves.js";
 import { operatorClient, Trees, nodeReader, checkBurnOnly, issuedOf } from "./burnonly.js";
-import { unitsToSats, satsToUnits, unitsToAtoms, atomsToUnits } from "./eth.js";
+import { unitsToSats, satsToUnits, unitsToAtoms, atomsToUnits, OFT_RECEIVER_ABI } from "./eth.js";
 import {
   transferTx,
   buildTx,
@@ -152,6 +152,93 @@ export function redemptionIdOf(seqChain, txid, vout) {
   return ethers.keccak256(ethers.toUtf8Bytes(`compages:redeem:${seqChain}:${txid}:${vout}`));
 }
 
+const OFT_IFACE = new ethers.Interface(OFT_RECEIVER_ABI);
+
+/** Configured CompagesOftReceiver addresses, lowercased and de-duplicated.
+ *  Omitted means none. A value that is not an address is refused: skipping a
+ *  typo would treat that receiver's deposits as ordinary local ones. */
+export function normalizeOftReceivers(list) {
+  if (list == null) return [];
+  if (!Array.isArray(list)) throw new Error("oftReceivers must be a list of addresses");
+  const out = [];
+  const seen = new Set();
+  for (const raw of list) {
+    const s = String(raw ?? "").trim();
+    if (!ethers.isAddress(s)) throw new Error(`oftReceivers entry is not an Ethereum address: ${s}`);
+    const a = ethers.getAddress(s).toLowerCase();
+    if (seen.has(a)) continue;
+    seen.add(a);
+    out.push(a);
+  }
+  return out;
+}
+
+const MAX_CONFIGURED_CCTP_FEE_BPS = 1000;
+
+function parseConfiguredBps(raw, fallback, name) {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw === "boolean") {
+    throw new Error(`${name} must be an integer basis-points value in 0..${MAX_CONFIGURED_CCTP_FEE_BPS}`);
+  }
+  let n;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`${name} must be an integer basis-points value in 0..${MAX_CONFIGURED_CCTP_FEE_BPS}`);
+    }
+    n = Number(trimmed);
+  } else if (typeof raw === "number") {
+    n = raw;
+  } else {
+    throw new Error(`${name} must be an integer basis-points value in 0..${MAX_CONFIGURED_CCTP_FEE_BPS}`);
+  }
+  if (!Number.isInteger(n) || n < 0 || n > MAX_CONFIGURED_CCTP_FEE_BPS) {
+    throw new Error(`${name} must be an integer basis-points value in 0..${MAX_CONFIGURED_CCTP_FEE_BPS}`);
+  }
+  return n;
+}
+
+/** CCTP V2 maxFee basis points from config for user-directed outbound burns.
+ *  Unset means 10 (0.10%). An explicit 0 stays 0. Malformed or out-of-range
+ *  values fail closed rather than silently collapsing to 0 or 100%. */
+export function configuredCctpMaxFeeBps(cfg) {
+  return parseConfiguredBps(cfg?.cctpMaxFeeBps, 10, "cctpMaxFeeBps");
+}
+
+/** CCTP V2 maxFee basis points for internal Solana -> Ethereum consolidation.
+ *  Defaults to 0 so consolidation never deducts from user backing unless the
+ *  operator has explicitly configured a fee budget (`cctpConsolidateMaxFeeBps`). */
+export function configuredCctpConsolidateMaxFeeBps(cfg) {
+  return parseConfiguredBps(cfg?.cctpConsolidateMaxFeeBps, 0, "cctpConsolidateMaxFeeBps");
+}
+
+/** maxFee for a CCTP V2 burn of `amountUnits`, in the token's base units.
+ *  TokenMessenger requires maxFee < amount, so a fee that would consume the
+ *  transfer is lowered by one unit. A zero amount has no fee. */
+export function cctpMaxFeeUnits(amountUnits, bps = 10) {
+  const amount = BigInt(amountUnits);
+  if (amount <= 0n) return 0n;
+  let n;
+  if (bps === undefined || bps === null) {
+    n = 10;
+  } else if (typeof bps === "boolean") {
+    throw new Error("cctpMaxFeeBps must be a non-negative integer");
+  } else if (typeof bps === "string") {
+    const trimmed = bps.trim();
+    if (!/^\d+$/.test(trimmed)) throw new Error("cctpMaxFeeBps must be a non-negative integer");
+    n = Number(trimmed);
+  } else if (typeof bps === "number") {
+    if (!Number.isInteger(bps) || bps < 0) throw new Error("cctpMaxFeeBps must be a non-negative integer");
+    n = bps;
+  } else {
+    throw new Error("cctpMaxFeeBps must be a non-negative integer");
+  }
+  if (n === 0) return 0n;
+  if (n >= 10_000) return amount - 1n;
+  const fee = (amount * BigInt(n)) / 10_000n;
+  return fee >= amount ? amount - 1n : fee;
+}
+
 /** A minimal async mutex: `run` executes `fn` after every earlier `run` has
  *  settled. */
 class Mutex {
@@ -202,6 +289,33 @@ export class Bridge {
       const op = operatorClient(url);
       this.issuerOps.set(assetId, { url, op, trees: new Trees(op), last: null });
     }
+    this.oftReceivers = normalizeOftReceivers(cfg?.oftReceivers);
+  }
+
+  /** maxFee passed to every outbound CCTP V2 burn this daemon sends. */
+  cctpMaxFee(amountUnits) {
+    return cctpMaxFeeUnits(amountUnits, configuredCctpMaxFeeBps(this.cfg));
+  }
+
+  /** Lowercased OFT receiver addresses. A bridge built without the
+   *  constructor (tests) reads the list from config. */
+  oftReceiverAddresses() {
+    if (Array.isArray(this.oftReceivers)) return this.oftReceivers;
+    return normalizeOftReceivers(this.cfg?.oftReceivers);
+  }
+
+  /** True when `from` is a configured CompagesOftReceiver. */
+  isOftSender(from) {
+    if (!from) return false;
+    const a = String(from).toLowerCase();
+    if (a === ethers.ZeroAddress) return false;
+    return this.oftReceiverAddresses().includes(a);
+  }
+
+  /** An OFT deposit: attributed from OftDeposit, or sent by a receiver we
+   *  could not attribute. Neither may be refunded by vault.refund. */
+  isOftDeposit(dep) {
+    return Boolean(dep?.oft) || this.isOftSender(dep?.from);
   }
 
   /** The units of an issuer-operated asset that live under burn-only sweeps,
@@ -713,30 +827,77 @@ export class Bridge {
     const confirmedHead = await this.ethSafeHead();
     this.lastEthSafeHead = confirmedHead;
     await this.checkDepositGaps(confirmedHead);
-    if (confirmedHead <= s.lastEthBlock) return;
 
     const chunk = this.cfg.ethLogChunk ?? 5000;
-    let from = s.lastEthBlock + 1;
-    while (from <= confirmedHead) {
-      const to = Math.min(from + chunk - 1, confirmedHead);
-      // Every vault is on this chain and shares its block numbers, so one
-      // cursor covers them all; a vault deployed later simply has no logs
-      // before its deploy block.
-      for (const address of this.eth.vaultAddresses) {
-        const vault = this.eth.vaultFor(address);
-        const logs = await vault.queryFilter(vault.filters.Deposited(), from, to);
-        for (const ev of logs) {
-          await this.handleDeposit(ev, address);
-        }
-        if ((await this.eth.vaultVersion(vault)) >= 3) {
-          for (const ev of await vault.queryFilter(vault.filters.CctpUnrecognized(), from, to)) {
-            this.recordUnrecognized(ev, address);
+    const initialEthBlock = s.lastEthBlock ?? 0;
+    if (confirmedHead > s.lastEthBlock) {
+      let from = s.lastEthBlock + 1;
+      while (from <= confirmedHead) {
+        const to = Math.min(from + chunk - 1, confirmedHead);
+        // Every vault is on this chain and shares its block numbers, so one
+        // cursor covers them all; a vault deployed later simply has no logs
+        // before its deploy block.
+        for (const address of this.eth.vaultAddresses) {
+          const vault = this.eth.vaultFor(address);
+          const logs = await vault.queryFilter(vault.filters.Deposited(), from, to);
+          for (const ev of logs) {
+            await this.handleDeposit(ev, address);
+          }
+          if ((await this.eth.vaultVersion(vault)) >= 3) {
+            for (const ev of await vault.queryFilter(vault.filters.CctpUnrecognized(), from, to)) {
+              this.recordUnrecognized(ev, address);
+            }
           }
         }
+        s.lastEthBlock = to;
+        this.state.save();
+        from = to + 1;
       }
-      s.lastEthBlock = to;
-      this.state.save();
-      from = to + 1;
+    }
+
+    // Arrivals an OFT receiver could not turn into a deposit. Track each
+    // receiver's own scan cursor so a newly configured receiver catches up
+    // from its start block rather than skipping everything before lastEthBlock.
+    const receivers = this.oftReceiverAddresses();
+    if (receivers.length) {
+      s.oftLastBlocks ??= {};
+      const startMap = new Map();
+      if (this.cfg.oftStartBlocks && typeof this.cfg.oftStartBlocks === "object") {
+        for (const [k, v] of Object.entries(this.cfg.oftStartBlocks)) {
+          const norm = ethers.isAddress(k) ? ethers.getAddress(k).toLowerCase() : String(k).toLowerCase();
+          startMap.set(norm, v);
+        }
+      }
+      for (const receiver of receivers) {
+        const startCfg = startMap.has(receiver)
+          ? startMap.get(receiver)
+          : this.cfg.oftStartBlock !== undefined
+            ? this.cfg.oftStartBlock
+            : this.cfg.vaultDeployBlock;
+        let initialCursor = initialEthBlock;
+        if (startCfg !== undefined && startCfg !== null) {
+          const n = typeof startCfg === "number" ? startCfg : Number(String(startCfg).trim());
+          if (!Number.isInteger(n) || n < 0) {
+            throw new Error(`oftStartBlock for ${receiver} must be a non-negative integer`);
+          }
+          initialCursor = Math.max(0, n - 1);
+        }
+        const prev =
+          s.oftLastBlocks[receiver] !== undefined
+            ? Math.min(s.oftLastBlocks[receiver], initialEthBlock)
+            : initialCursor;
+        let rFrom = prev + 1;
+        while (rFrom <= confirmedHead) {
+          const rTo = Math.min(rFrom + chunk - 1, confirmedHead);
+          const oft = this.oftContract(receiver);
+          for (const ev of await oft.queryFilter(oft.filters.OftUnrecognized(), rFrom, rTo)) {
+            this.recordOftUnrecognized(ev, receiver);
+          }
+          s.oftLastBlocks[receiver] = rTo;
+          this.state.save();
+          rFrom = rTo + 1;
+        }
+      }
     }
   }
 
@@ -811,6 +972,111 @@ export class Bridge {
     this.log(`vault ${vaultAddress}: USDC arrived by CCTP for no recognised purpose; refunding it to domain ${ev.args.sourceDomain}`);
   }
 
+  /** The contract the daemon reads OftUnrecognized from. Cached per address. */
+  oftContract(address) {
+    this._oftContracts ??= new Map();
+    const key = String(address).toLowerCase();
+    let c = this._oftContracts.get(key);
+    if (!c) {
+      const runner = this.eth?.wallet ?? this.eth?.provider;
+      if (!runner) throw new Error(`no Ethereum provider to read OFT receiver ${key}`);
+      c = new ethers.Contract(key, OFT_RECEIVER_ABI, runner);
+      this._oftContracts.set(key, c);
+    }
+    return c;
+  }
+
+  /** The OftDeposit in `receipt` for this vault deposit, or null when it is
+   *  missing or ambiguous. The log has to come from the receiver itself:
+   *  anyone can emit a lookalike from another contract in the same transaction. */
+  oftAttribution(receipt, receiver, nonce, amount) {
+    const wantNonce = BigInt(nonce);
+    const wantAmount = BigInt(amount);
+    const addr = String(receiver).toLowerCase();
+    const found = [];
+    for (const log of receipt?.logs ?? []) {
+      if (String(log.address ?? "").toLowerCase() !== addr) continue;
+      let parsed;
+      try {
+        parsed = OFT_IFACE.parseLog(log);
+      } catch {
+        continue;
+      }
+      if (parsed?.name !== "OftDeposit") continue;
+      if (BigInt(parsed.args.nonce) !== wantNonce) continue;
+      if (BigInt(parsed.args.amount) !== wantAmount) continue;
+      found.push(parsed);
+    }
+    if (found.length !== 1) return null;
+    const e = found[0];
+    return {
+      receiver: addr,
+      srcEid: Number(e.args.srcEid),
+      sender: e.args.sender,
+      guid: e.args.guid,
+      amount: e.args.amount.toString(),
+    };
+  }
+
+  /** Persist an OftUnrecognized arrival. Keyed by receiver and guid, which the
+   *  receiver accepts at most once, so a re-scan does not file it twice. */
+  recordOftUnrecognized(ev, receiver) {
+    const s = this.state.data;
+    s.oftUnrecognized ??= {};
+    const addr = String(receiver).toLowerCase();
+    const guid = ev.args.guid;
+    const key = `${addr}:${guid}`;
+    const existing = s.oftUnrecognized[key];
+    if (existing) {
+      if (existing.ethTxHash === ev.transactionHash && existing.ethBlock === ev.blockNumber) return;
+      existing.srcEid = Number(ev.args.srcEid);
+      existing.sender = ev.args.sender;
+      existing.amount = ev.args.amount.toString();
+      existing.composeMsg = ev.args.composeMsg;
+      existing.ethTxHash = ev.transactionHash;
+      existing.ethBlock = ev.blockNumber;
+      existing.updatedAt = new Date().toISOString();
+      this.state.save();
+      this.log(
+        `oft receiver ${addr}: updated unrecognized arrival ${guid} after rescan ` +
+          `(${ev.transactionHash} at block ${ev.blockNumber})`
+      );
+      return;
+    }
+    s.oftUnrecognized[key] = {
+      key,
+      receiver: addr,
+      srcEid: Number(ev.args.srcEid),
+      sender: ev.args.sender,
+      guid,
+      amount: ev.args.amount.toString(),
+      composeMsg: ev.args.composeMsg,
+      ethTxHash: ev.transactionHash,
+      ethBlock: ev.blockNumber,
+      createdAt: new Date().toISOString(),
+    };
+    this.state.save();
+    this.log(
+      `oft receiver ${addr}: unrecognized arrival from endpoint ${ev.args.srcEid} ` +
+        `(${ev.args.amount} units, ${ev.transactionHash}); recorded for a manual return`
+    );
+  }
+
+  /** Stop an OFT deposit from being refunded by vault.refund. That call pays
+   *  the receiver contract, consumes the refund id, and leaves the sender
+   *  with nothing on either chain. The record stays so an operator can return
+   *  the tokens on the source chain. */
+  parkOftManualRefund(dep) {
+    const reason = dep.oft
+      ? `OFT deposit from endpoint ${dep.oft.srcEid} sender ${dep.oft.sender} must be returned on the source chain; a vault refund would pay ${dep.oft.receiver} and consume the refund id`
+      : `deposit from OFT receiver ${String(dep.from).toLowerCase()} has no source attribution; a vault refund would trap the tokens in the receiver`;
+    if (dep.status === "refund_oft_manual" && dep.refundManualReason === reason) return;
+    dep.status = "refund_oft_manual";
+    dep.refundManualReason = reason;
+    this.state.save();
+    this.log(`${dep.tag ?? `deposit #${dep.nonce}`}: parked for a manual OFT return`);
+  }
+
   async handleDeposit(ev, vaultAddress = null) {
     const s = this.state.data;
     const nonce = ev.args.nonce.toString();
@@ -853,6 +1119,19 @@ export class Bridge {
         }
       }
     }
+    // A deposit whose `from` is a configured OFT receiver was not sent by a
+    // local account. Attribute it from OftDeposit, or park it: minting it as
+    // an ordinary deposit, or refunding it to `from`, both lose the sender.
+    let oft = null;
+    let oftReview = null;
+    if (this.isOftSender(ev.args.from)) {
+      const receipt = await this.eth.provider.getTransactionReceipt(ev.transactionHash);
+      // No receipt, or a receipt whose logs have not been filled in yet, is
+      // retried. A receipt that has logs but no matching OftDeposit is final.
+      if (!receipt?.logs?.length) throw new Error(`receipt of ${ev.transactionHash} not available yet`);
+      oft = this.oftAttribution(receipt, ev.args.from, ev.args.nonce, ev.args.amount);
+      if (!oft) oftReview = "OFT receiver deposit has no OftDeposit log matching its nonce and amount";
+    }
     const dep = {
       nonce,
       key,
@@ -866,12 +1145,18 @@ export class Bridge {
       amountUnits: ev.args.amount.toString(),
       seqAddress: ev.args.sequentiaAddress,
       ...(cctp ? { cctp } : {}),
-      status: "minting",
+      ...(oft ? { oft } : {}),
+      status: oftReview ? "oft_review" : "minting",
+      ...(oftReview ? { error: oftReview } : {}),
       steps: {},
       createdAt: new Date().toISOString(),
     };
     s.deposits[key] = dep;
     this.state.save();
+    if (oftReview) {
+      this.log(`deposit #${nonce}: ${oftReview}; parked for review`);
+      return;
+    }
     this.log(
       `deposit #${nonce}: ${dep.amountUnits} units of ${token} from ${dep.from} -> ${dep.seqAddress}`
     );
@@ -884,6 +1169,16 @@ export class Bridge {
   }
 
   async mintDeposit(dep) {
+    // A retry of an unattributed OFT deposit must not mint it. handleDeposit
+    // already parks the first sighting; this covers a record an operator
+    // sent back through the mint path.
+    if (this.isOftSender(dep.from) && !dep.oft) {
+      dep.status = "oft_review";
+      dep.error ??= "OFT receiver deposit has no OftDeposit attribution; it was not minted";
+      this.state.save();
+      this.log(`${dep.tag ?? `deposit #${dep.nonce}`}: ${dep.error}`);
+      return;
+    }
     const s = this.state.data;
 
     // 1. Validate the destination address on the Sequentia node.
@@ -1866,6 +2161,13 @@ export class Bridge {
   async processRefunds() {
     for (const dep of Object.values(this.state.data.deposits)) {
       if (!["refund_pending", "refunding", "refund_queued"].includes(dep.status)) continue;
+      // Never vault.refund an OFT deposit. The recipient would be the
+      // receiver contract, the refund id would be consumed, and the source
+      // sender would be left with no record to return the tokens by.
+      if (this.isOftDeposit(dep)) {
+        this.parkOftManualRefund(dep);
+        continue;
+      }
       const id = dep.refundIdHex ?? refundId(this.cfg.ethChainId, dep.nonce, dep.key === dep.nonce ? null : dep.vault);
       // Refund out of the vault that took the deposit: no other vault holds
       // escrow for it.
@@ -1893,7 +2195,7 @@ export class Bridge {
           ? await this.payOut(
               dep,
               vault,
-              [dep.amountUnits, dep.cctp.sourceDomain, this.cctp.refundRecipient(dep.cctp.sourceDomain, dep.cctp.sender), id, 0n],
+              [dep.amountUnits, dep.cctp.sourceDomain, this.cctp.refundRecipient(dep.cctp.sourceDomain, dep.cctp.sender), id, this.cctpMaxFee(dep.amountUnits)],
               "refundCctp"
             )
           : await this.payOut(dep, vault, [tokenAddr, dep.from, dep.amountUnits, id], "refund");
@@ -2534,7 +2836,7 @@ export class Bridge {
           this.state.save();
         }
         const r = viaCctp
-          ? await this.payOut(rec, vault, [rec.amountUnits, destDomain, ethers.zeroPadValue(rec.ethAddress, 32), id, 0n], "releaseCctp")
+          ? await this.payOut(rec, vault, [rec.amountUnits, destDomain, ethers.zeroPadValue(rec.ethAddress, 32), id, this.cctpMaxFee(rec.amountUnits)], "releaseCctp")
           : await this.payOut(rec, vault, [tokenAddr, rec.ethAddress, rec.amountUnits, id]);
         if (r.halted) {
           rec.status = "halted";
@@ -2660,22 +2962,45 @@ export class Bridge {
       throw Object.assign(new Error("that is a leaf deposit address of this bridge, not a destination"), { badRequest: true });
     }
     const s = this.state.data;
+    const cap = this.cfg.solMaxWatchedIntents ?? 1000;
+    const ensureSolWatchCapacity = (excludeAddr = null) => {
+      const watchedEntries = () =>
+        Object.entries(s.solWrapIntents).filter(([a, entry]) => a !== excludeAddr && this.solIntentWatched(a, entry));
+      if (watchedEntries().length < cap) return;
+      const unfunded = watchedEntries()
+        .filter(([a]) => !this.solIntentFunded(a))
+        .sort((a, b) => this.solIntentOpenedAt(a[1]) - this.solIntentOpenedAt(b[1]));
+      const ttl = this.solUnfundedWatchMs();
+      let evicted = false;
+      for (const [, entry] of unfunded) {
+        if (watchedEntries().length < cap) break;
+        entry.createdAt = new Date(Date.now() - ttl - 1_000).toISOString();
+        evicted = true;
+        this.log(`sol wrap intent ${entry.index}: unfunded watch ended to make room for a new deposit address`);
+      }
+      if (watchedEntries().length >= cap) {
+        if (evicted) this.state.save();
+        throw Object.assign(new Error("the bridge is watching too many deposit addresses right now; try again later"), {
+          busy: true,
+        });
+      }
+    };
     for (const [addr, it] of Object.entries(s.solWrapIntents)) {
       if (it.seqAddress === seqAddress) {
+        // Refreshing an already-watched intent is capacity-neutral; reviving
+        // an expired or evicted intent consumes a watch slot and must respect cap.
+        if (!this.solIntentWatched(addr, it)) ensureSolWatchCapacity(addr);
         it.createdAt = new Date().toISOString();
         this.state.save();
         this.log(`sol wrap intent ${it.index}: revived ${addr} -> ${seqAddress}`);
         return addr;
       }
     }
-    // Every intent is polled for days, so an unbounded number of them is an
-    // unbounded RPC bill; past the cap, new ones wait for old ones to expire.
-    const watched = Object.entries(s.solWrapIntents).filter(([a, it]) => this.solIntentWatched(a, it)).length;
-    if (watched >= (this.cfg.solMaxWatchedIntents ?? 1000)) {
-      throw Object.assign(new Error("the bridge is watching too many deposit addresses right now; try again later"), {
-        busy: true,
-      });
-    }
+    // Every intent is polled while it is watched, so an unbounded number of
+    // them is an unbounded RPC bill. Unfunded intents are dropped first (the
+    // same request revives one when its user returns). Only a cap filled with
+    // intents that already hold deposits refuses a new one.
+    ensureSolWatchCapacity();
     const index = s.solIntentIndex ?? 0;
     s.solIntentIndex = index + 1;
     const kp = this.sol.depositKeypair(index);
@@ -2690,18 +3015,43 @@ export class Bridge {
     return kp.address;
   }
 
-  /** An intent is polled while young, or while any of its deposits is still in
-   *  flight, so RPC load stays bounded as intents accumulate. A deposit sent
-   *  to an expired intent is recovered by requesting a wrap for the same
-   *  Sequentia destination again: createSolWrapIntent revives the intent (same
-   *  address) instead of allocating a new one. */
+  /** An intent is polled while its watch window is open, or while any of its
+   *  deposits is still in flight. An intent with no deposit yet is watched
+   *  for `solUnfundedWatchHours` (default 2); one that has received funds is
+   *  watched for `solWatchDays` (default 7). A deposit sent after the window
+   *  is recovered by requesting a wrap for the same Sequentia destination
+   *  again: createSolWrapIntent revives the intent (same address) instead of
+   *  allocating a new one. */
   solIntentWatched(address, intent) {
-    const days = this.cfg.solWatchDays ?? 7;
-    if (Date.now() - Date.parse(intent.createdAt) < days * 86_400_000) return true;
+    const windowMs = this.solIntentFunded(address) ? this.solFundedWatchMs() : this.solUnfundedWatchMs();
+    const opened = Date.parse(intent.createdAt);
+    if (Number.isFinite(opened) && Date.now() - opened < windowMs) return true;
     const TERMINAL = new Set(["minted", "dust_manual", "failed_manual"]);
-    return Object.values(this.state.data.solDeposits).some(
+    return Object.values(this.state.data.solDeposits ?? {}).some(
       (d) => d.address === address && !TERMINAL.has(d.status)
     );
+  }
+
+  /** True when any deposit has been recorded for this wrap address. */
+  solIntentFunded(address) {
+    return Object.values(this.state.data.solDeposits ?? {}).some((d) => d.address === address);
+  }
+
+  solIntentOpenedAt(intent) {
+    const t = Date.parse(intent?.createdAt);
+    return Number.isFinite(t) ? t : 0;
+  }
+
+  solUnfundedWatchMs() {
+    const hours = Number(this.cfg.solUnfundedWatchHours ?? 2);
+    const h = Number.isFinite(hours) && hours >= 0 ? hours : 2;
+    return h * 3_600_000;
+  }
+
+  solFundedWatchMs() {
+    const days = Number(this.cfg.solWatchDays ?? 7);
+    const d = Number.isFinite(days) && days >= 0 ? days : 7;
+    return d * 86_400_000;
   }
 
   /** Scan watched wrap intents for finalized inbound transfers and mint them:
@@ -3766,7 +4116,7 @@ export class Bridge {
         this.state.save();
         const ata = ataAddress(rec.solAddress, rec.solMint, TOKEN_PROGRAM);
         const recipient = `0x${Buffer.from(b58decode(ata)).toString("hex")}`;
-        const r = await this.payOut(rec, vault, [rec.amountUnits, 5, recipient, id, 0n], "releaseCctp");
+        const r = await this.payOut(rec, vault, [rec.amountUnits, 5, recipient, id, this.cctpMaxFee(rec.amountUnits)], "releaseCctp");
         if (r.halted) {
           rec.status = "halted";
           this.state.save();
@@ -4193,6 +4543,8 @@ export class Bridge {
       "refund_cancelled",
       "release_discarded",
       "refund_discarded",
+      "refund_oft_manual",
+      "oft_review",
     ]);
     const records = {};
     for (const [group, list] of Object.entries({
@@ -4304,6 +4656,16 @@ export class Bridge {
     for (const key of this.depositConflicts ?? []) {
       problems.push({ key: `conflict:${key}`, severity: "critical", title: `deposit ${key} reappeared in a different transaction`, detail: "an Ethereum reorg rewrote a deposit already recorded" });
     }
+    const oftUnrecognized = Object.values(s.oftUnrecognized ?? {});
+    if (oftUnrecognized.length) {
+      const sample = oftUnrecognized[0];
+      problems.push({
+        key: "oft:unrecognized",
+        severity: "warning",
+        title: `${oftUnrecognized.length} unrecognized OFT arrival(s) are in the vault`,
+        detail: `${sample.receiver} from endpoint ${sample.srcEid}, amount ${sample.amount}, tx ${sample.ethTxHash}`,
+      });
+    }
 
     const balances = await this.operatingBalances();
     const low = (cond, key, title, detail) => cond && problems.push({ key, severity: "warning", title, detail });
@@ -4321,6 +4683,11 @@ export class Bridge {
       phases,
       records,
       halted: s.halted ?? {},
+      oft: {
+        unrecognized: (s.oftUnrecognized && Object.keys(s.oftUnrecognized).length) || 0,
+        refundManual: records.deposits?.refund_oft_manual?.count ?? 0,
+        review: records.deposits?.oft_review?.count ?? 0,
+      },
       invariants: this.invariantReport ?? null,
       balances,
       problems,

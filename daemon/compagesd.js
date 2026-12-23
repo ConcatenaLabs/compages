@@ -79,6 +79,7 @@ async function main() {
     `Compages starting: ${cfg.ethChainName} (chain ${cfg.ethChainId}, vault ${cfg.vaultAddress}, operator ${eth.wallet.address})` +
       ` <-> Sequentia [${chainInfo.chain}] wallet '${walletInfo.walletname}' at height ${chainInfo.blocks}`
   );
+  if (bridge.oftReceivers.length) log(`OFT receivers: ${bridge.oftReceivers.join(", ")}`);
   const ethBal = await eth.provider.getBalance(eth.wallet.address);
   log(`operator gas balance: ${ethBal} wei${ethBal === 0n ? " (WARNING: cannot send releases)" : ""}`);
 

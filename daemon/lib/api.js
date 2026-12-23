@@ -45,14 +45,25 @@ export function ipv6Prefix64(ip) {
   return groups.map((g) => parseInt(g, 16).toString(16)).join(":") + "::/64";
 }
 
-/** The client a request counts against: the socket peer, or the first
- *  X-Forwarded-For hop when the daemon sits behind a reverse proxy it trusts
- *  (`trustProxy`). One IPv6 client owns a whole /64, so it counts as one. */
-export function clientIpOf(req, trustProxy = false) {
+/** The client a request counts against: the socket peer, or, when the daemon
+ *  sits behind a reverse proxy it trusts (`trustProxy`), the address that
+ *  proxy appended. Proxies append, so the client is `trustProxyHops` (default
+ *  1) entries from the right of X-Forwarded-For; a value the client put
+ *  further left is ignored. One IPv6 client owns a whole /64, so it counts
+ *  as one. */
+export function clientIpOf(req, trustProxy = false, trustProxyHops = 1) {
   let ip = req.socket?.remoteAddress ?? "unknown";
   if (trustProxy) {
-    const fwd = String(req.headers?.["x-forwarded-for"] ?? "").split(",")[0].trim();
-    if (fwd) ip = fwd;
+    const parts = String(req.headers?.["x-forwarded-for"] ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length) {
+      let hops = Number(trustProxyHops);
+      if (!Number.isFinite(hops) || hops < 1) hops = 1;
+      hops = Math.floor(hops);
+      ip = parts[Math.max(0, parts.length - hops)];
+    }
   }
   if (ip.includes(":") && !ip.toLowerCase().startsWith("::ffff:")) ip = ipv6Prefix64(ip) ?? ip;
   return ip;
@@ -65,15 +76,39 @@ export class RateLimiter {
     this.maxKeys = maxKeys;
     this.hits = new Map(); // key -> { windowStart, count }
   }
-  /** Count one call against `key`; true once it exceeds `limit` in the window. */
+  /** Drop windows that have already elapsed. */
+  pruneExpired(now) {
+    for (const [k, v] of this.hits) {
+      if (now - v.windowStart > this.windowMs) this.hits.delete(k);
+    }
+  }
+
+  /** Count one call against `key`; true once it exceeds `limit` in the window.
+   *  At `maxKeys`, expired windows are dropped first and then the oldest
+   *  remaining key, one at a time. The map is never cleared: a flood of new
+   *  keys must not reset every other client's count. */
   over(key, limit, now = Date.now()) {
     let h = this.hits.get(key);
     if (!h || now - h.windowStart > this.windowMs) {
-      h = { windowStart: now, count: 0 };
-      this.hits.set(key, h);
+      const freshKey = !this.hits.has(key);
+      if (freshKey && this.hits.size >= this.maxKeys) {
+        this.pruneExpired(now);
+        while (this.hits.size >= this.maxKeys && this.hits.size > 0) {
+          const oldest = this.hits.keys().next().value;
+          if (oldest === undefined) break;
+          this.hits.delete(oldest);
+        }
+      }
+      if (this.hits.has(key)) {
+        h = this.hits.get(key);
+        h.windowStart = now;
+        h.count = 0;
+      } else {
+        h = { windowStart: now, count: 0 };
+        this.hits.set(key, h);
+      }
     }
     h.count++;
-    if (this.hits.size > this.maxKeys) this.hits.clear(); // bounded memory under a flood
     return h.count > limit;
   }
 }
@@ -231,7 +266,7 @@ export function startApi(cfg, eth, seq, state, bridge, log) {
   // is watched, and every redemption address is a wallet key.
   const limiter = new RateLimiter();
   const overLimit = (req, bucket = "intent", limit = cfg.intentLimitPerHour ?? 30) =>
-    limiter.over(`${bucket}:${clientIpOf(req, cfg.trustProxy)}`, limit);
+    limiter.over(`${bucket}:${clientIpOf(req, cfg.trustProxy, cfg.trustProxyHops)}`, limit);
 
   function adminAuthorized(req) {
     if (!cfg.adminToken) return false;

@@ -98,5 +98,12 @@
   "apiPort": 9950,
   "porHistoryDir": "/var/lib/compages-reserves",
   "pollIntervalMs": 15000,
+
+  "_oftReceivers_note": "CompagesOftReceiver addresses. Deposits from these are attributed from OftDeposit and are never refunded with vault.refund. Unrecognized arrivals are recorded for a manual return. Leave empty when none is deployed.",
+  "oftReceivers": [],
+  "_cctpMaxFeeBps_note": "CCTP V2 maxFee on user-directed outbound burns (releases and refunds), in integer basis points 0..1000. 10 is 0.10%. 0 keeps the fee at 0. Internal Solana->Ethereum consolidation uses cctpConsolidateMaxFeeBps (default 0).",
+  "cctpMaxFeeBps": 10,
+  "cctpConsolidateMaxFeeBps": 0,
+
   "stateFile": "state/compages-state.json"
 }
