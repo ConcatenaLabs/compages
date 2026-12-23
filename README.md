@@ -421,7 +421,12 @@ receives the mint. Either way the message's nonce says whether it was
 already relayed. Between the
 burn and the mint the amount is in transit: the reserves page
 (`inTransitAtoms`, with each Solana burn listed) and the supply invariant
-count it as backing, so a move in flight never reads as a shortfall.
+count it as backing, so a move in flight never reads as a shortfall. It is
+counted net of Circle's fee (`feeExecuted` once attested, the burn's `maxFee`
+until then), and not at all once its arrival is known: its `RebalancedIn`
+indexed on the vault, or its nonce seen consumed on the message transmitter,
+which is asked before each count. When the transmitter cannot be read the
+backing is not judged rather than possibly counting the same funds twice.
 
 Each Solana burn leaves a small account holding Circle's record of the
 message, paid for from the treasury. Circle's program lets the payer close it
@@ -833,7 +838,8 @@ outcome the node could not confirm yet; re-checked every tick), `minted`
 `delivery_reorged` (a delivery later displaced on Sequentia), `refund_pending`,
 `refunding`, `refund_queued` (over the vault's rate limit, waiting out its
 delay), `refunded`, `refund_cancelled` (a queued refund the guardian
-cancelled), `refund_discarded` (a cancelled refund the owner discarded on the
+cancelled; read again from the vault until the owner reinstates or discards
+it), `refund_discarded` (a cancelled refund the owner discarded on the
 vault; an operator decides), `refund_failed_manual`, and `failed_manual` (paused
 for operator review; Solana deposits use `dust_manual` instead of the refund
 states). A deposit paid as a leaf goes from `minting` through `leaf_minted`
@@ -848,7 +854,8 @@ reason says of what), `halted`, `new`, `releasing`, `release_paused` (the
 vault's releases are paused), `queued` (over the vault's rate limit; the
 daemon executes it once `executeAfter` passes, in block time),
 `release_cancelled` (a queued release the guardian cancelled; an operator
-decides), `release_discarded` (a cancelled release the owner discarded on
+decides, and the daemon follows the vault until the owner reinstates it,
+queued again, or discards it), `release_discarded` (a cancelled release the owner discarded on
 the vault; an operator decides), `released`, `destroy_pending`, `destroying`, `done`,
 plus the terminal `dust_ignored`, `ignored_unknown_asset`,
 `ignored_wrong_network` (an asset returned to the wrong leg's address),
@@ -958,6 +965,8 @@ Configuration reference (`daemon/config.example.json`):
 | `ethStuckMinutes`, `ethTxWaitMs` | When an unmined payout is replaced at the same nonce with higher fees (default 10), and how long one send waits for mining (default 180000) |
 | `minOperatorGasWei`, `minFeeAssetBalance`, `minSolTreasuryLamports` | Balances below which the health report and alerts warn (defaults 0.02 ETH, 1 unit, 0.05 SOL) |
 | `phaseStaleMinutes`, `invariantIntervalMs`, `gapCheckMinutes` | When a loop phase that keeps failing is reported (default 10), how often supply invariants are checked (default 60000) and how often vault deposit counts are reconciled (default 10) |
+| `haltOnUnreadableEscrow`, `invariantIdleIntentMs` | Whether backing that cannot be read on its chain is treated as unreadable, never replaced by the escrow ledger, and an asset whose backing stays unreadable on two checks in a row is halted (default false: a source on a chain the daemon has no connection to is read from its ledger and reported as such, and an unreadable read is logged and skipped), and how often a Solana wrap address no longer watched is re-read for the backing check (default 600000) |
+| `destroyConfirmations`, `destroyFinalConfirmations` | How deep a redemption's burn must be before the redemption is settled and the burn counts as destroyed (default 1), and how deep before it is final and its signed transaction is let go (default 6, never below the first). Raising `destroyConfirmations` re-opens burns settled shallower until they reach the new depth, and has a burn already final checked on chain again when the new depth is above the one it was final at (`destroyFinalDepth`; a burn made final before that depth was recorded is checked once) |
 | `stateFile` | Path of the JSON state file |
 
 The Sequentia wallet named in `seqWallet` must hold enough of `seqFeeAsset`
@@ -1004,11 +1013,64 @@ problems are pushed to `alertUrl` once a minute, repeated every
 clear.
 
 Supply invariants are checked every minute against the chain: the supply the
-Sequentia chain reports may never exceed the daemon's ledger, and for assets
-that keep an escrow ledger, circulating supply may never exceed escrow beyond
-what is in flight. A breach seen on two consecutive checks halts minting for
-that asset until an operator clears it, and an escrow ledger that would go
-negative halts payouts too. A halt is sticky on purpose.
+Sequentia chain reports may never exceed the daemon's ledger, and for every
+asset, what circulates may never exceed what its source chains actually hold.
+
+A redemption is paid out before its returned units are destroyed: the units
+come back to the bridge's Sequentia wallet, the payout is made (paid, owed on
+the vault, or queued there), and only then are they burned. Between the two,
+they are still in the chain's supply while their backing has left the vault.
+So what circulates, the liability, is the chain's supply less redemptions
+whose payout or vault reservation is established on chain and whose burn is
+still to come (queued, cancelled-but-reinstatable, released, burn pending or
+broadcast, or burn handed to the operator). A payout that is only sent
+("releasing") is not allowed for: the vault still holds it, and allowing for
+it would hide a shortfall of its size. The payout's proof is kept apart from
+the burn's progress, so a paid redemption whose burn is parked for the
+operator stays allowed for, and is reported as `paidNotBurnedManual`. The
+reserves report (`/api/por`) judges `backed` by the same liability
+(`liabilityAtoms`, beside the raw `chainSupplyAtoms`, `paidNotBurnedAtoms` and
+`releasingAtoms`), so its verdict agrees with its reconciliation and with the
+invariant; refunds queued or cancelled on a vault are left out of both the
+escrow figure and what is owed (`reservedRefundAtoms`). A release or refund
+the owner discards from the vault's cancelled list goes back into its free
+balance, and the record stops being allowed for as paid or set aside. Each
+change to what a vault sets aside drops the report's cached balances, a
+cached balance is never served after such a change in place of a failed
+read, and a report whose reservations changed while it was measured is
+measured again or left without a verdict (`measurementError`).
+
+Backing is read live, never from the escrow ledger: the unreserved balance of
+every watched vault (balance less owed, queued and cancelled payouts, all read
+at one block) and, with the Solana leg configured, the treasury and every
+funded wrap address. A source on a chain the daemon has no connection to is
+read from its escrow ledger instead, and the check says so: `escrowSource` is
+`chain` only when every source was read on its chain, `mixed` or `ledger`
+otherwise. Assets backed by the same pool (one token across the watched vaults,
+one Solana mint) are also judged together, the pool counted once, so two
+assets cannot both pass against the same funds; a short pool halts every asset
+on it, and `/api/por` reports it as `sharedPool`. Sharing is transitive (A and B
+share one pool, B and C another: all three are one group), and `/api/por`
+measures the whole group even when one asset is asked for. A retired mapping
+claims from no pool, in the invariant and in `/api/por` alike.
+
+A breach seen on two consecutive checks halts minting for that asset until an
+operator clears it, and an escrow ledger that would go negative on a payout
+halts payouts too. A backing read that fails is logged and the check skipped
+for that pass, unless `haltOnUnreadableEscrow` is set: then a source the daemon
+cannot read on its chain is unreadable even if it has a ledger, and two failed
+reads in a row halt minting as well. A halt is sticky on purpose.
+
+A redemption is settled, and its burn counts as destroyed, once the burn is
+`destroyConfirmations` deep (default 1). Until then the signed burn is kept and
+examined every pass: broadcast again if it left the mempool, rebuilt only once
+a conflicting spend of its inputs is in a block, and handed to the operator if
+it has not confirmed in `unresolvedHours`. A spend still in the mempool, a
+parent that is not in a block, or a node that cannot answer never leads to a
+second burn. A settled burn is checked until it is `destroyFinalConfirmations`
+deep (default 6), its block and depth recorded and its signed transaction kept:
+if a reorg takes it out of its block the redemption is re-opened and the same
+transaction broadcast again.
 
 Records that need a person, and halts, are handled with `admin.js`, which
 talks to the running daemon's admin API (enabled by `adminToken`):

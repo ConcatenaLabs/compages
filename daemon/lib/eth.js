@@ -59,6 +59,8 @@ export const VAULT_ABI = [
   "event ReleaseCancelled(bytes32 indexed redemptionId, address indexed by)",
   "event ReleaseDeferred(bytes32 indexed redemptionId, address indexed token, address indexed to, uint256 amount)",
   "event RebalancedIn(address indexed token, uint256 amount, uint32 indexed sourceDomain, bytes32 sender)",
+  "event Rebalanced(address indexed token, address indexed to, uint256 amount, string destination)",
+  "event LockedStablecoinBurned(address indexed token, uint256 amount)",
   "event CctpUnrecognized(uint32 indexed sourceDomain, bytes32 sender, bytes32 cctpNonce, uint256 amount, bytes hookData)",
   "event CctpForwarded(uint32 indexed sourceDomain, bytes32 indexed mintRecipient, bytes32 cctpNonce)",
   "function VERSION() view returns (uint256)",
@@ -70,6 +72,9 @@ export const VAULT_ABI = [
   "function receiveCctp(bytes message, bytes attestation)",
   "function queuedRelease(bytes32) view returns (address token, address to, uint256 amount, uint256 executeAfter, uint8 state, bool isRefund)",
   "function owed(address token, address account) view returns (uint256)",
+  "function owedTotal(address token) view returns (uint256)",
+  "function queuedTotal(address token) view returns (uint256)",
+  "function cancelledTotal(address token) view returns (uint256)",
   "function releasesPaused() view returns (bool)",
   "function releaseDelay() view returns (uint256)",
   "function cctpUsdc() view returns (address)",
@@ -85,6 +90,7 @@ export const VAULT_ABI = [
 export const OFT_RECEIVER_ABI = [
   "event OftDeposit(uint256 indexed nonce, uint32 indexed srcEid, bytes32 sender, bytes32 guid, uint256 amount)",
   "event OftUnrecognized(uint32 indexed srcEid, bytes32 sender, bytes32 guid, uint256 amount, bytes composeMsg)",
+  "event RebalancedIn(address indexed token, uint256 amount, uint32 indexed sourceDomain, bytes32 sender)",
 ];
 
 const ERC20_ABI = [
@@ -312,16 +318,67 @@ export class Eth {
     };
   }
 
-  /** What one vault holds of `token` (ZeroAddress or "eth" for ether). */
-  async vaultHolding(vault, token) {
+  /** The block every read of one backing measurement is pinned to, as
+   *  `{ blockTag }`, or `{}` when the provider cannot say (a test double
+   *  without getBlockNumber). A balance and a reservation read at different
+   *  blocks can straddle a queued payout executing: the balance read after
+   *  it left beside the reservation read before it was released counts it
+   *  twice against backing, and the other way round not at all, which
+   *  overstates backing by its amount. */
+  async backingSnapshot() {
+    if (typeof this.provider?.getBlockNumber !== "function") return {};
+    const n = await this.provider.getBlockNumber();
+    return Number.isSafeInteger(Number(n)) ? { blockTag: Number(n) } : {};
+  }
+
+  /** The ERC-20 contract a balance is read through. */
+  erc20For(token) {
+    return new ethers.Contract(ethers.getAddress(token), ERC20_BALANCE_ABI, this.provider);
+  }
+
+  /** What one vault holds of `token` (ZeroAddress or "eth" for ether), at
+   *  `blockTag` when given. */
+  async vaultHolding(vault, token, { blockTag } = {}) {
     const addr = await vault.getAddress();
-    if (token === "eth" || token === ethers.ZeroAddress) return BigInt(await this.provider.getBalance(addr));
-    const erc20 = new ethers.Contract(ethers.getAddress(token), ERC20_BALANCE_ABI, this.provider);
-    return BigInt(await erc20.balanceOf(addr));
+    const at = blockTag === undefined ? [] : [blockTag];
+    if (token === "eth" || token === ethers.ZeroAddress) return BigInt(await this.provider.getBalance(addr, ...at));
+    return BigInt(await this.erc20For(token).balanceOf(addr, ...(blockTag === undefined ? [] : [{ blockTag }])));
+  }
+
+  /** What one vault holds of `token` and how much of it actually backs
+   *  circulating supply: { balance, reserved, unreserved, blockTag }.
+   *
+   *  A version-3 vault sets aside amounts already committed to individual
+   *  users whose Sequentia side is settled: payouts owed to a recipient that
+   *  refused them (owedTotal), releases waiting in the queue (queuedTotal) and
+   *  cancelled releases the owner may still reinstate (cancelledTotal). Those
+   *  are not free backing, and counting them as such would hide a shortfall of
+   *  exactly their size. An older vault has none of these and reserves
+   *  nothing. The unreserved figure never goes below zero.
+   *
+   *  The balance and the reservations are read at one block: `blockTag` when
+   *  the caller pins one (escrowBalance pins one for every vault), otherwise
+   *  the block current when this measurement starts. */
+  async vaultBacking(vault, token, { blockTag } = {}) {
+    const snap = blockTag === undefined ? await this.backingSnapshot() : { blockTag };
+    const overrides = snap.blockTag === undefined ? [] : [{ blockTag: snap.blockTag }];
+    const native = token === "eth" || token === ethers.ZeroAddress;
+    const balance = await this.vaultHolding(vault, native ? "eth" : token, snap);
+    let reserved = 0n;
+    if ((await this.vaultVersion(vault)) >= 3) {
+      const t = native ? ethers.ZeroAddress : ethers.getAddress(token);
+      const [owed, queued, cancelled] = await Promise.all([
+        vault.owedTotal(t, ...overrides),
+        vault.queuedTotal(t, ...overrides),
+        vault.cancelledTotal(t, ...overrides),
+      ]);
+      reserved = BigInt(owed) + BigInt(queued) + BigInt(cancelled);
+    }
+    return { balance, reserved, unreserved: balance > reserved ? balance - reserved : 0n, blockTag: snap.blockTag ?? null };
   }
 
   /** How much of `token` is actually escrowed, in that token's base units:
-   *  the total held across every vault this bridge watches.
+   *  the unreserved balance across every vault this bridge watches.
    *
    *  Read from the chain rather than from the daemon's own escrow counter, for
    *  the same reason circulating supply is read from the Sequentia chain: if
@@ -332,18 +389,17 @@ export class Eth {
    *
    *  Every watched vault counts, not just the one a source names. Escrow left
    *  in a superseded vault is still escrow, and omitting it would understate
-   *  backing and read as a shortfall. */
+   *  backing and read as a shortfall. What each vault has reserved for owed,
+   *  queued or cancelled payouts is left out (see vaultBacking), and each
+   *  vault is clamped at zero on its own so one vault's reservations can never
+   *  eat into another's balance. Every vault is read at the same block, so a
+   *  payout or a rebalance between two vaults cannot be seen in both or in
+   *  neither. */
   async escrowBalance(token) {
-    const native = token === "eth" || token === ethers.ZeroAddress;
-    const erc20 = native
-      ? null
-      : new ethers.Contract(ethers.getAddress(token), ERC20_BALANCE_ABI, this.provider);
+    const snap = await this.backingSnapshot();
     let total = 0n;
     for (const addr of this.vaultAddresses) {
-      const held = native
-        ? await this.provider.getBalance(ethers.getAddress(addr))
-        : await erc20.balanceOf(ethers.getAddress(addr));
-      total += BigInt(held);
+      total += (await this.vaultBacking(this.vaults.get(addr), token, snap)).unreserved;
     }
     return total;
   }

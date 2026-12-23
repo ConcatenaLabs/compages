@@ -3,6 +3,7 @@
 // codes come from the page's own encoder (qr.js).
 
 import { qrSvg } from "./qr.js";
+import { reserveView } from "./reserves.js";
 import {
   ZERO_ADDRESS,
   dataAllowance,
@@ -2938,14 +2939,6 @@ function renderCustody() {
   }
 }
 
-/** Why a reserve could not be verified, in plain words. */
-function plainSupplyError(err) {
-  if (/more burned than issued/i.test(err)) {
-    return "its issuance is not on the current chain, which happens when an asset was issued before a chain reset";
-  }
-  return err;
-}
-
 /** Proof of reserves: what is locked on each source chain, beside what
  *  circulates on Sequentia. An unmeasured side is shown as unmeasured, never
  *  as zero. */
@@ -2968,47 +2961,11 @@ async function refreshReserves() {
   }
   box.innerHTML = "";
   for (const a of rows) {
-    const precision = a.precision ?? 8;
-    const supply = formatAtoms(a.chainCirculatingAtoms, precision);
-    const locked = formatAtoms(a.escrowedAtoms, precision);
     const label = a.ticker ?? a.symbol ?? (a.assetId ? short(a.assetId) : "unknown asset");
-    let verdict;
-    let vcls = "";
-    if (a.backed === true) {
-      verdict = "fully backed";
-      vcls = "ok";
-    } else if (a.backed === false) {
-      verdict = "short: less is locked than circulates";
-      vcls = "bad";
-    } else if (a.chainSupplyError) verdict = "cannot be checked";
-    else verdict = "locked amount not measured";
-
+    // On chain, required backing and locked are three figures (reserves.js).
+    const { verdict, vcls, lines } = reserveView(a, { formatAtoms, formatUnits });
     const row = document.createElement("div");
     row.className = "porrow";
-    const lines = [];
-    lines.push(
-      `${supply === null ? "amount in circulation unknown" : `${supply} in circulation`} · ` +
-        `${locked === null ? "locked amount not measured" : `${locked} locked`}`
-    );
-    if (a.backed === null && a.chainSupplyError) lines.push(`Cannot be checked: ${plainSupplyError(a.chainSupplyError)}.`);
-    if (Array.isArray(a.sources) && a.sources.length) {
-      const per = a.sources.map((s) => {
-        const where = s.chainName ?? `chain ${s.chainId}`;
-        if (s.escrowError) return `${where}: unreadable (${s.escrowError})`;
-        if (s.escrowedUnits === null || s.escrowedUnits === undefined) return `${where}: not measured`;
-        // A rate-limited refresh keeps the last good figure; say how old it is.
-        const age = s.stale && s.readAt ? ` as of ${s.readAt.replace("T", " ").slice(0, 16)} UTC` : "";
-        return `${where} ${formatUnits(s.escrowedUnits, s.decimals ?? 8)}${age}`;
-      });
-      lines.push(`Locked on ${per.join(", ")}.`);
-    }
-    // Minted but still with the issuer is inventory, not anyone's claim.
-    if (a.issuerHeldAtoms && a.issuedAtoms) {
-      lines.push(
-        `${formatAtoms(a.issuedAtoms, precision)} minted, of which ${formatAtoms(a.issuerHeldAtoms, precision)} is still held by the bridge and issued to nobody.`
-      );
-    }
-    if (a.custody) lines.push(`Reserve held as ${a.custody}.`);
     row.innerHTML =
       `<div class="head"><span class="tick">${escapeHtml(label)}</span><span class="verdict ${vcls}">${escapeHtml(verdict)}</span></div>` +
       lines.map((l) => `<div>${escapeHtml(l)}</div>`).join("");

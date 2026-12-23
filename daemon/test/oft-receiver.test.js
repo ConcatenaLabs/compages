@@ -256,8 +256,9 @@ test("OftUnrecognized arrivals are recorded once, beside a CCTP unrecognized arr
     [
       OFT,
       {
-        filters: { OftUnrecognized: () => ({ name: "OftUnrecognized" }) },
-        queryFilter: async (_filter, from, to) => {
+        filters: { OftUnrecognized: () => ({ name: "OftUnrecognized" }), RebalancedIn: () => ({ name: "RebalancedIn" }) },
+        queryFilter: async (filter, from, to) => {
+          if (filter.name !== "OftUnrecognized") return [];
           ranges.push([from, to]);
           return oftEvents;
         },
@@ -278,6 +279,9 @@ test("OftUnrecognized arrivals are recorded once, beside a CCTP unrecognized arr
     filters: {
       Deposited: () => ({ name: "Deposited" }),
       CctpUnrecognized: () => ({ name: "CctpUnrecognized" }),
+      Rebalanced: () => ({ name: "Rebalanced" }),
+      RebalancedIn: () => ({ name: "RebalancedIn" }),
+      LockedStablecoinBurned: () => ({ name: "LockedStablecoinBurned" }),
     },
     queryFilter: async (filter) => (filter.name === "CctpUnrecognized" ? [cctpEv] : []),
   };
@@ -566,8 +570,9 @@ test("newly configured OFT receiver scans from oftStartBlock and reconciles reor
   const queried = [];
   b.eth.provider.getBlockNumber = async () => 10;
   b.oftContract = () => ({
-    filters: { OftUnrecognized: () => "f" },
-    queryFilter: async (_f, from, to) => {
+    filters: { OftUnrecognized: () => "f", RebalancedIn: () => "r" },
+    queryFilter: async (f, from, to) => {
+      if (f !== "f") return [];
       queried.push([from, to]);
       return [unrecognizedEvent({ guid: GUID, tx: TX, blockNumber: 6 })];
     },
