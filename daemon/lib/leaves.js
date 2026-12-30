@@ -482,7 +482,11 @@ export class LeafDeposits {
       const id = await this.feeAssetId();
       const own = this.cfg.seqFeeAsset;
       const ownId = /^[0-9a-f]{64}$/.test(String(own)) ? own : (await this.bridge.seq.node("dumpassetlabels"))?.[own];
-      if (id !== ownId) return;
+      if (!ownId) throw new Error(`the node has no asset labelled ${own}`);
+      if (id !== ownId) {
+        delete this.feeTopUpError;
+        return;
+      }
       const last = this.s.leafFeeTopUps?.at(-1);
       if (last) {
         const t = await this.bridge.seq.call("gettransaction", { txid: last.txid }).catch(() => null);
@@ -497,7 +501,10 @@ export class LeafDeposits {
       }
       const target = BigInt(await this.bridge.limiter.feeAtoms(1000)) * boards;
       const have = holdingOf(await this.wallet.balance(), id).onchain;
-      if (have * 4n >= target) return;
+      if (have * 4n >= target) {
+        delete this.feeTopUpError;
+        return;
+      }
       const amount = target - have;
       const address = await this.wallet.address();
       const txid = await this.bridge.seq.call("sendtoaddress", {
