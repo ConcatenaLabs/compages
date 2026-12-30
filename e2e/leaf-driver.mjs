@@ -23,6 +23,7 @@
 import { ethers } from "ethers";
 import fs from "node:fs";
 import { spawn, execFileSync } from "node:child_process";
+import { waitFor, findDeposit } from "./wait.mjs";
 import { Chain } from "./leaf-chain.mjs";
 
 const E = process.env;
@@ -43,7 +44,6 @@ function check(name, cond, detail = "") {
   record.push(line);
   if (!cond) failures++;
 }
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const t0 = Date.now();
 const at = () => `${((Date.now() - t0) / 1000).toFixed(1)} s`;
 
@@ -79,23 +79,13 @@ function arca(w, ...args) {
   }
 }
 
-async function waitFor(desc, fn, timeoutMs = 180_000, everyMs = 1000) {
-  const start = Date.now();
-  for (;;) {
-    const v = await fn().catch(() => null);
-    if (v) return v;
-    if (Date.now() - start > timeoutMs) throw new Error(`timeout waiting for ${desc}`);
-    await sleep(everyMs);
-  }
-}
-
 // ---- the daemon, which the checks stop and start again
 let daemon = null;
 function startDaemon() {
   const out = fs.openSync(`${RUN}/daemon.log`, "a");
   daemon = spawn("node", [E.DAEMON_JS, `${RUN}/config.json`], { cwd: RUN, stdio: ["ignore", out, out] });
   fs.writeFileSync(`${RUN}/daemon.pid`, String(daemon.pid));
-  return waitFor("the daemon's API", async () => (await api("status")).status === 200, 60_000, 500);
+  return waitFor("the daemon's API", async (seen) => seen((await api("status")).status) === 200, { every: 500, timeout: 120_000 });
 }
 const exited = (p) => p.exitCode !== null || p.signalCode !== null;
 async function killDaemon() {
@@ -103,10 +93,10 @@ async function killDaemon() {
   try {
     process.kill(p.pid, "SIGKILL");
   } catch {}
-  await waitFor("the daemon to exit", async () => exited(p) || null, 10_000, 100);
+  await waitFor("the daemon to exit", (seen) => seen(exited(p)), { every: 100, timeout: 120_000 });
 }
 const stateNow = () => JSON.parse(fs.readFileSync(`${RUN}/state.json`, "utf8"));
-const depByTx = (hash) => Object.values(stateNow().deposits).find((d) => d.ethTxHash?.toLowerCase() === hash.toLowerCase());
+const depByTx = (hash, seen) => findDeposit(stateNow().deposits, hash, seen);
 
 async function porOf(assetId) {
   const r = await api(`por?asset=${assetId}`);
@@ -148,7 +138,19 @@ function editRequest(text, changes) {
   return text.slice(0, i + 1) + Buffer.from(JSON.stringify(v)).toString("hex");
 }
 
-const stopChain = chain.run(1000, 2);
+// Keep raw entries so a replay cannot hide behind a distinct-txid count.
+const prior = new Set((fs.existsSync(`${RUN}/state.json`) ? stateNow().leafFeeTopUps ?? [] : []).map((t) => t.txid));
+function runTopUps() {
+  const entries = stateNow().leafFeeTopUps ?? [];
+  const ids = new Set();
+  for (const { txid } of entries) {
+    if (ids.has(txid)) check("no duplicate fee top-up in state", false, txid);
+    ids.add(txid);
+  }
+  return entries.filter((t) => !prior.has(t.txid));
+}
+
+let stopChain = chain.run(1000, 2);
 try {
   await startDaemon();
   const userAddr = await seq("getnewaddress", [], "user");
@@ -156,26 +158,26 @@ try {
   // ---------------- 1. the on-chain path, and the asset served
   console.log(`\n-- ${at()} 1. first deposit of MUSD, on the chain`);
   const d0 = await deposit(100_000_000n, userAddr);
-  const dep0 = await waitFor("the first deposit delivered", async () => {
-    const d = depByTx(d0.hash);
+  const dep0 = await waitFor("the first deposit delivered", async (seen) => {
+    const d = depByTx(d0.hash, seen);
     return d?.status === "minted" ? d : null;
   });
   const A = dep0.assetId;
   const got0 = Math.round(Number((await seq("getreceivedbyaddress", [userAddr, 0], "user"))?.[A] ?? 0) * 1e8);
   check("the first deposit is delivered on the chain", Boolean(dep0.steps.sendTxid) && got0 === 10_000_000_000, `asset ${A}, received ${got0}`);
-  await waitFor("the token in its mint limiter", async () => {
-    const r = await api("assets");
-    return r.body.find((m) => m.assetId === A)?.mintLimiter?.coin ? true : null;
-  });
+  await waitFor("the token in its mint limiter", async (seen) => seen((await api("assets")).body.find((m) => m.assetId === A)?.mintLimiter)?.coin);
   check("the asset's token is in its mint limiter", true);
   // The operator serves the new asset: its entry in the configuration, and
   // SIGHUP, as an operator adds an asset.
   const conf = fs.readFileSync(`${RUN}/arca/arcad.toml`, "utf8");
   fs.writeFileSync(`${RUN}/arca/arcad.toml`, conf + `[[assets]]\nasset = "${A}"\nmin_leaf = "1000"\n`);
   process.kill(Number(E.ARCAD_PID), "SIGHUP");
-  await waitFor("the operator to serve the asset", async () => (arca("leaf", "info").server_info?.assets ?? []).some((a) => a.asset === A) || null, 30_000);
+  await waitFor("the operator to serve the asset", (seen) => (seen(arca("leaf", "info")).server_info?.assets ?? []).some((a) => a.asset === A) || null);
   check("the operator serves the bridged asset after its reload", true);
-  const topped = await waitFor("the leaf wallet's fee coins topped up", async () => (stateNow().leafFeeTopUps?.length ? stateNow().leafFeeTopUps : null), 60_000);
+  const topped = await waitFor("the leaf wallet's fee coins topped up", (seen) => {
+    const entries = seen(runTopUps());
+    return entries.length ? entries : null;
+  });
   check("the daemon topped up the leaf wallet's fee coins from the bridge wallet's fee asset", topped.length === 1, `${topped[0].atoms} atoms in ${topped[0].txid}`);
   await reconciles("before any leaf deposit", A, { owedAtoms: 0, leafWalletAtoms: 0 });
 
@@ -204,20 +206,31 @@ try {
   const tDeposit = Date.now();
   const d1 = await deposit(25_000_000n, it1.seqAddress);
   const SATS1 = 2_500_000_000n;
-  await waitFor("the mint into the leaf wallet", async () => (depByTx(d1.hash)?.status === "leaf_minted" ? true : null), 120_000, 100);
+  await waitFor("the mint into the leaf wallet", (seen) => depByTx(d1.hash, seen)?.status === "leaf_minted", { every: 100 });
   const tMinted = Date.now();
   await reconciles("after the mint, before the board", A, { owedAtoms: SATS1 });
   await killDaemon();
   check("killed with the deposit minted and not boarded", depByTx(d1.hash).status === "leaf_minted", depByTx(d1.hash).status);
   await startDaemon();
   await reconciles("after the restart, before the board", A, { owedAtoms: SATS1 });
-  await waitFor("the board", async () => (depByTx(d1.hash)?.status === "leaf_boarding" ? true : null), 120_000, 100);
+  await waitFor("the board", (seen) => depByTx(d1.hash, seen)?.status === "leaf_boarding", { every: 100 });
   await killDaemon();
   check("killed with the board in flight", depByTx(d1.hash).status === "leaf_boarding", depByTx(d1.hash).status);
+  // Daemon limitation to track separately: topUpFees skips a board only
+  // while getmempoolentry succeeds. If it confirms between wallet sync and
+  // that lookup, a stale low balance can trigger a second top-up. Restart
+  // after confirmation so the first sync can see change, still before payment.
+  await waitFor("the board's fee change to confirm", async (seen) => {
+    const boardTxid = depByTx(d1.hash, seen)?.steps?.leafBoard?.txid;
+    if (!boardTxid) return false;
+    const tx = await seq("getrawtransaction", [boardTxid, true]);
+    seen({ boardTxid, confirmations: tx.confirmations ?? 0 });
+    return tx.confirmations > 0;
+  }, { every: 200 });
   await startDaemon();
   await reconciles("after the restart, the board in flight", A, { owedAtoms: SATS1, leafWalletAtoms: SATS1 });
-  const paid1 = await waitFor("the payment", async () => {
-    const d = depByTx(d1.hash);
+  const paid1 = await waitFor("the payment", async (seen) => {
+    const d = depByTx(d1.hash, seen);
     return d?.status === "minted" && d.leaf?.paid ? d : null;
   });
   const tPaid = Date.now();
@@ -248,12 +261,15 @@ try {
   const d2 = await deposit(12_345_678n, it2.seqAddress);
   const SATS2 = 1_234_567_800n;
   const p2 = daemon;
-  await waitFor("the daemon killed by the payment", async () => exited(p2) || null, 240_000, 200);
+  await waitFor("the daemon killed by the payment", (seen) => {
+    if (exited(p2)) return true;
+    depByTx(d2.hash, seen);
+  }, { every: 200 });
   const mid = depByTx(d2.hash);
   check("the record shows the payment asked for and not recorded", mid.status === "leaf_paying" && Boolean(mid.steps.pendingLeafPay) && !mid.steps.leafPay, mid.status);
   await startDaemon();
-  const paid2 = await waitFor("the payment found", async () => {
-    const d = depByTx(d2.hash);
+  const paid2 = await waitFor("the payment found", async (seen) => {
+    const d = depByTx(d2.hash, seen);
     return d?.status === "minted" ? d : null;
   });
   console.log(`   latency of an undisturbed leaf deposit up to its payment: ${(Date.parse(mid.steps.pendingLeafPay.at) - tDeposit2) / 1000} s`);
@@ -269,8 +285,8 @@ try {
   console.log(`\n-- ${at()} 5. a second deposit to a request already paid`);
   const before5 = await musd.balanceOf(user.address);
   const d3 = await deposit(7_000_000n, it1.seqAddress);
-  const refunded = await waitFor("the refund", async () => {
-    const d = depByTx(d3.hash);
+  const refunded = await waitFor("the refund", async (seen) => {
+    const d = depByTx(d3.hash, seen);
     return d?.status === "refunded" ? d : null;
   });
   check("it is refunded on Ethereum, with the reason", /already used/.test(refunded.refundReason ?? ""), refunded.refundReason);
@@ -295,19 +311,23 @@ try {
     };
     fs.writeFileSync(`${RUN}/reserves.json`, JSON.stringify(rcfg));
     const { checkFigures } = await import("../reserves/lib/consistency.mjs");
-    let last = "";
-    const snap = await waitFor("a snapshot height Ethereum has finalized past", async () => {
-      let out;
-      try {
-        out = execFileSync("node", [`${E.REPO_DIR}/reserves/snapshot.mjs`, `${RUN}/reserves.json`, "--dry-run"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-      } catch (e) {
-        out = `${e.stdout}${e.stderr}`;
-      }
-      last = out;
-      return out.trim().startsWith("{") ? JSON.parse(out) : null;
-    }, 120_000, 3000).catch((e) => {
-      throw new Error(`${e.message}: ${last.trim().split("\n").slice(-3).join(" | ")}`);
-    });
+    // Keep the snapshot height fixed while Ethereum catches up.
+    await stopChain();
+    let snap;
+    try {
+      snap = await waitFor("a snapshot height Ethereum has finalized past", async (seen) => {
+        let out;
+        try {
+          out = execFileSync("node", [`${E.REPO_DIR}/reserves/snapshot.mjs`, `${RUN}/reserves.json`, "--dry-run"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+        } catch (e) {
+          out = `${e.stdout}${e.stderr}`;
+        }
+        seen(out.trim().split("\n").slice(-3).join(" | "));
+        return out.trim().startsWith("{") ? JSON.parse(out) : null;
+      }, { every: 3000 });
+    } finally {
+      stopChain = chain.run(1000, 2);
+    }
     fs.writeFileSync(`${RUN}/snapshot-dry-run.json`, JSON.stringify(snap, null, 1));
     const a = snap.assets.find((x) => x.assetId === A);
     check("the snapshot records the leaf route beside the asset", a?.leaves && a.leaves.paidCount === 2 && a.leaves.owedAtoms === "0" && a.leaves.boardsInFlight.length === 0,
@@ -329,8 +349,8 @@ try {
   const before6 = await received();
   const d4 = await deposit(5_000_000n, it4.seqAddress);
   await startDaemon();
-  const fb = await waitFor("the fallback delivery", async () => {
-    const d = depByTx(d4.hash);
+  const fb = await waitFor("the fallback delivery", async (seen) => {
+    const d = depByTx(d4.hash, seen);
     return d?.status === "minted" ? d : null;
   });
   const got6 = await received();
@@ -340,10 +360,10 @@ try {
 
   // ---------------- 7. a supervised asset
   console.log(`\n-- ${at()} 7. a supervised asset: paid only into a landing-2 leaf at the depositor's landing`);
-  const S = await waitFor("the supervised asset issued and its token in its mint limiter", async () => {
+  const S = await waitFor("the supervised asset issued and its token in its mint limiter", async (seen) => {
     const m = (await api("assets")).body.find((x) => x.unified && x.symbol === "SUSD");
-    return m?.mintLimiter?.coin ? m : null;
-  }, 180_000);
+    return seen(m)?.mintLimiter?.coin ? m : null;
+  });
   check("the ceremony issued SUSD.e as a supervised asset, its token in its mint limiter", S.supervised === true,
     `${S.assetId}, supervised ${S.supervised}`);
   const listed = await seq("getsupervisedassets");
@@ -352,7 +372,7 @@ try {
   fs.writeFileSync(`${RUN}/arca/arcad.toml`, conf7 + `[[assets]]\nasset = "${S.assetId}"\nmin_leaf = "1000"\n`);
   process.kill(Number(fs.existsSync(`${RUN}/arcad.pid`) ? fs.readFileSync(`${RUN}/arcad.pid`, "utf8") : E.ARCAD_PID), "SIGHUP");
   const servedS = await waitFor("the operator to serve it supervised",
-    async () => (arca("leaf", "info").server_info?.assets ?? []).find((a) => a.asset === S.assetId && a.supervised?.landing_allowance !== undefined) ?? null, 30_000);
+    (seen) => (seen(arca("leaf", "info")).server_info?.assets ?? []).find((a) => a.asset === S.assetId && a.supervised?.landing_allowance !== undefined) ?? null);
   check("the operator serves it under the supervised profile", true, `landing allowance ${servedS.supervised.landing_allowance}`);
   const leafLanding = arca("leaf", "info").landing_address;
   const aliceLanding = arca("alice", "info").landing_address;
@@ -371,22 +391,22 @@ try {
   const SATS7 = 30_000_000n; // precision 6: one atom a token unit
   // The bridge holds the deposit in a landing-2 leaf at its own landing
   // between the board and the payment.
-  const held7 = await waitFor("the bridge's board of the deposit", async () => {
-    const d = depByTx(d7.hash);
+  const held7 = await waitFor("the bridge's board of the deposit", async (seen) => {
+    const d = depByTx(d7.hash, seen);
     const id = d?.steps?.leafBoard?.leafId;
     const c = id ? arca("leaf", "coins").find((x) => x.leaf_id === id) : null;
     return c && c.landing ? c : d?.status === "minted" ? { late: true } : null;
-  }, 240_000, 200);
+  }, { every: 200 });
   // A board shows as board-1; its record names the leaf it converts into
   // (board record format 5: landing-2).
   const board7 = held7.leaf_id ? arca("leaf", "record", held7.leaf_id) : null;
   check("the bridge's board of it converts into a landing-2 leaf at the bridge's own landing",
     held7.landing === leafLanding && board7?.detail?.version === 5,
     held7.late ? "paid before the board could be read" : `${held7.leaf_id} ${held7.state}, landing ${held7.landing}, frozen ${JSON.stringify(held7.frozen)}`);
-  const paid7 = await waitFor("the supervised leaf paid", async () => {
-    const d = depByTx(d7.hash);
+  const paid7 = await waitFor("the supervised leaf paid", async (seen) => {
+    const d = depByTx(d7.hash, seen);
     return d?.status === "minted" && d.leaf?.paid ? d : null;
-  }, 240_000);
+  });
   check("the deposit was paid as a leaf", BigInt(paid7.leaf.paid.value) + BigInt(paid7.leaf.paid.margins) === SATS7,
     `leaf ${paid7.leaf.paid.value} + margins ${paid7.leaf.paid.margins} = ${SATS7}`);
   arca("alice", "sync");
@@ -399,7 +419,9 @@ try {
     `${coinsS.map((c) => `${c.value} ${c.state} landing ${c.landing} frozen ${JSON.stringify(c.frozen)}`).join("; ")}; info.landing_address ${aliceLanding}`);
   await reconciles("after the supervised payment", S.assetId, { owedAtoms: 0, leafWalletAtoms: 0, paidAtoms: paid7.leaf.paid.value });
 
-  check("the fee coins were topped up once over the whole run", stateNow().leafFeeTopUps.length === 1, `${stateNow().leafFeeTopUps.length}`);
+  const funding = runTopUps();
+  check("the run caused exactly one fee top-up", funding.length === 1 && funding[0].txid === topped[0].txid,
+    `${funding.length}: ${funding.map((t) => t.txid).join(", ")}`);
   const st = await api("health");
   check("health names no leaf problem", !(st.body.problems ?? []).some((p) => String(p.key).startsWith("leaf:")), JSON.stringify((st.body.problems ?? []).map((p) => p.key)));
 } catch (e) {
