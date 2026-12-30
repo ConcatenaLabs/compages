@@ -47,7 +47,7 @@
 // chooses the template from the operator's `info`; the bridge builds no leaf.
 
 import { execFile } from "node:child_process";
-import { satsToAmount } from "./seqrpc.js";
+import { formatAssetAmount, satsToAmount } from "./seqrpc.js";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const HEX20 = /^[0-9a-f]{40}$/;
@@ -442,6 +442,10 @@ export class LeafDeposits {
     return dep.leaf.address;
   }
 
+  formatAmount(atoms, assetId) {
+    return formatAssetAmount(atoms, this.mappingOfAsset(assetId)?.[1]?.precision);
+  }
+
   /** After the mint: the deposit waits its turn to board. */
   minted(dep) {
     dep.status = "leaf_minted";
@@ -449,7 +453,7 @@ export class LeafDeposits {
     delete dep.error;
     delete dep.nextAttemptAt;
     this.bridge.state.save();
-    this.log(`${dep.tag}: minted ${satsToAmount(dep.sats)} into the leaf wallet; boarding next`);
+    this.log(`${dep.tag}: minted ${this.formatAmount(dep.sats, dep.assetId)} into the leaf wallet; boarding next`);
   }
 
   // ------------------------------------------------------------ the phase
@@ -516,7 +520,7 @@ export class LeafDeposits {
       (this.s.leafFeeTopUps ??= []).push({ txid, atoms: amount.toString(), address, at: new Date().toISOString() });
       this.bridge.state.save();
       delete this.feeTopUpError;
-      this.log(`leaf wallet: topped up its fee coins with ${satsToAmount(amount)} of ${own} (${txid}); it held ${have} atoms`);
+      this.log(`leaf wallet: topped up its fee coins with ${this.formatAmount(amount, id)} of ${own} (${txid}); it held ${have} atoms`);
     } catch (e) {
       this.feeTopUpError = e.message;
       this.log(`leaf wallet: fee top-up failed: ${e.message}`);
@@ -657,7 +661,7 @@ export class LeafDeposits {
     delete dep.waiting;
     dep.leaf.boardedAt = new Date().toISOString();
     this.bridge.state.save();
-    this.log(`${dep.tag}: boarded ${satsToAmount(dep.sats)} into the leaf wallet (${b.txid}); spendable once final`);
+    this.log(`${dep.tag}: boarded ${this.formatAmount(dep.sats, dep.assetId)} into the leaf wallet (${b.txid}); spendable once final`);
   }
 
   /** The deposit's coin as the wallet has it now. */

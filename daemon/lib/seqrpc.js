@@ -68,3 +68,14 @@ export function satsToAmount(sats) {
   const frac = (s % 100000000n).toString().padStart(8, "0");
   return `${whole}.${frac}`;
 }
+
+// Display only. Sequentia RPC amounts always use satsToAmount, regardless of asset precision.
+export function formatAssetAmount(atoms, precision) {
+  const places = Number.isInteger(precision) && precision >= 0 && precision <= 8 ? precision : 8;
+  const value = BigInt(atoms);
+  if (places === 0) return value.toString();
+  const scale = 10n ** BigInt(places);
+  const magnitude = value < 0n ? -value : value;
+  const fraction = (magnitude % scale).toString().padStart(places, "0");
+  return `${value < 0n ? "-" : ""}${magnitude / scale}.${fraction}`;
+}

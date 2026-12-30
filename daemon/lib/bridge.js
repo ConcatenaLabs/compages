@@ -26,7 +26,7 @@
 
 import crypto from "node:crypto";
 import { ethers } from "ethers";
-import { amountToSats, satsToAmount } from "./seqrpc.js";
+import { amountToSats, formatAssetAmount, satsToAmount } from "./seqrpc.js";
 import { MintLimiter, mintNext } from "./limiter.js";
 import { LeafDeposits } from "./leaves.js";
 import { operatorClient, Trees, nodeReader, checkBurnOnly, issuedOf } from "./burnonly.js";
@@ -1864,7 +1864,7 @@ export class Bridge {
     dep.steps.mintTxid = c.txid;
     this.state.save();
     this.log(
-      `${dep.tag ?? `deposit #${dep.nonce}`}: reissued ${satsToAmount(c.sats)} of existing asset ${mapping.assetId} (${mapping.symbol})`
+      `${dep.tag ?? `deposit #${dep.nonce}`}: reissued ${formatAssetAmount(c.sats, mapping.precision)} of existing asset ${mapping.assetId} (${mapping.symbol})`
     );
     return mapping;
   }
@@ -2472,7 +2472,7 @@ export class Bridge {
       return;
     }
     this.finishSend(dep, sendTxid);
-    this.log(`${tag}: sent ${satsToAmount(dep.sats)} ${mapping.symbol} in ${sendTxid}`);
+    this.log(`${tag}: sent ${formatAssetAmount(dep.sats, mapping.precision)} ${mapping.symbol} in ${sendTxid}`);
   }
 
   /** Record a confirmed delivery. */
@@ -4839,7 +4839,7 @@ export class Bridge {
     rec.status = "done";
     if (info) this.noteBurnDepth(rec, txid, info);
     this.state.save();
-    this.log(`redemption ${rec.key}: destroyed ${satsToAmount(rec.sats)} ${label} in ${txid}`);
+    this.log(`redemption ${rec.key}: destroyed ${formatAssetAmount(rec.sats, mapping?.precision)} ${label} in ${txid}`);
   }
 
   /** Re-drive Solana redemptions across ticks: finality waits, in-flight
