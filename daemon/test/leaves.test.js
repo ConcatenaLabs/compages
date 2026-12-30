@@ -323,6 +323,145 @@ test("no fee top-up while a board waits in the mempool: its fee change is not co
   assert.equal(sent.length, 1, "topped up once the board is out of the mempool and the coins are still short");
 });
 
+test("a transient fee top-up failure clears once balance is confirmed sufficient, without sending a top-up", async () => {
+  const h = harness();
+  const FEE = "f".repeat(64);
+  const sent = [];
+  h.bridge.cfg.leafWallet.feeCheckMs = 0;
+  h.bridge.limiter = { feeAtoms: async (v) => v }; // 50 * 1,000 = 50,000 target
+  h.bridge.seq = {
+    node: async () => ({}),
+    call: async (m, p) => {
+      if (m === "sendtoaddress") {
+        sent.push(p);
+        return `tx${sent.length}`;
+      }
+      throw new Error(m);
+    },
+  };
+  h.wallet.balance = async () => {
+    throw new Error("arca balance: the node: RPC error -28: Loading wallet…");
+  };
+  await h.leaves.topUpFees();
+  assert.match(h.leaves.feeTopUpError, /Loading wallet/);
+  assert.deepEqual(
+    h.leaves.problems().map((p) => p.key),
+    ["leaf:fees"]
+  );
+  // Balance check succeeds at the exact quarter threshold (12,500 * 4 >= 50,000): error must clear with no send.
+  h.wallet.balance = async () => ({ sequentia_onchain: { [FEE]: "12500" } });
+  await h.leaves.topUpFees();
+  assert.equal(h.leaves.feeTopUpError, undefined);
+  assert.deepEqual(h.leaves.problems(), []);
+  assert.equal(sent.length, 0);
+});
+
+test("fee top-up error stays active during ongoing failures or unverified early returns", async () => {
+  const h = harness();
+  const FEE = "f".repeat(64);
+  let confirmations = 0;
+  let pooled = false;
+  let sendShouldFail = true;
+  h.bridge.cfg.leafWallet.feeCheckMs = 0;
+  h.bridge.limiter = { feeAtoms: async (v) => v }; // 50,000 target
+  h.bridge.seq = {
+    node: async (m, p) => {
+      if (m === "getmempoolentry") {
+        if (pooled && p.txid === "board1") return { vsize: 400 };
+        throw new Error("Transaction not in mempool");
+      }
+      return {};
+    },
+    call: async (m) => {
+      if (m === "gettransaction") return { confirmations };
+      if (m === "sendtoaddress") {
+        if (sendShouldFail) throw new Error("seq rpc sendtoaddress: Insufficient funds (code -6)");
+        return "tx2";
+      }
+      throw new Error(m);
+    },
+  };
+  h.data.leafFeeTopUps = [{ txid: "tx1", atoms: "40000", address: "ert1qleafwallet", at: new Date().toISOString() }];
+  // Initial failure while unconfirmed top-up is absent (balance read fails).
+  confirmations = 1;
+  h.wallet.balance = async () => {
+    throw new Error("arca balance: temporary error");
+  };
+  await h.leaves.topUpFees();
+  assert.match(h.leaves.feeTopUpError, /temporary error/);
+
+  // Unconfirmed previous top-up returns early without checking balance: keep error.
+  confirmations = 0;
+  h.wallet.balance = async () => ({ sequentia_onchain: { [FEE]: "50000" } });
+  await h.leaves.topUpFees();
+  assert.match(h.leaves.feeTopUpError, /temporary error/);
+
+  // Board in mempool returns early without checking balance: keep error.
+  confirmations = 1;
+  pooled = true;
+  h.data.deposits = { 1: { key: "1", status: "leaf_boarding", steps: { leafBoard: { txid: "board1" } } } };
+  await h.leaves.topUpFees();
+  assert.match(h.leaves.feeTopUpError, /temporary error/);
+
+  // Balance low and sendtoaddress still failing: keep error updated.
+  pooled = false;
+  h.wallet.balance = async () => ({ sequentia_onchain: { [FEE]: "1000" } });
+  await h.leaves.topUpFees();
+  assert.match(h.leaves.feeTopUpError, /Insufficient funds/);
+  assert.deepEqual(
+    h.leaves.problems().map((p) => p.key),
+    ["leaf:fees"]
+  );
+
+  // Successful top-up clears error.
+  sendShouldFail = false;
+  await h.leaves.topUpFees();
+  assert.equal(h.leaves.feeTopUpError, undefined);
+  assert.deepEqual(h.leaves.problems(), []);
+});
+
+test("a transient dumpassetlabels failure clears once the leaf wallet uses a resolved separate fee asset, and missing labels stay degraded", async () => {
+  const h = harness();
+  h.bridge.cfg.leafWallet.feeAsset = "e".repeat(64);
+  h.bridge.limiter = { feeAtoms: async (v) => v };
+  let mode = "error";
+  h.bridge.seq = {
+    node: async (m) => {
+      if (m === "dumpassetlabels") {
+        if (mode === "error") throw new Error("seq rpc dumpassetlabels: Loading wallet… (code -28)");
+        if (mode === "missing") return {};
+        return { "fee-label": "f".repeat(64) };
+      }
+      return {};
+    },
+    call: async (m) => {
+      throw new Error(m);
+    },
+  };
+  h.bridge.cfg.seqFeeAsset = "fee-label";
+  const other = new LeafDeposits(h.bridge, h.wallet);
+  other.c.feeCheckMs = 0;
+  await other.topUpFees();
+  assert.match(other.feeTopUpError, /Loading wallet/);
+  assert.deepEqual(
+    other.problems().map((p) => p.key),
+    ["leaf:fees"]
+  );
+  // A missing label must not be mistaken for a separate fee asset.
+  mode = "missing";
+  await other.topUpFees();
+  assert.match(other.feeTopUpError, /the node has no asset labelled fee-label/);
+  assert.deepEqual(
+    other.problems().map((p) => p.key),
+    ["leaf:fees"]
+  );
+  // Once the label resolves to a different asset id, clear the stale warning.
+  mode = "resolved";
+  await other.topUpFees();
+  assert.equal(other.feeTopUpError, undefined);
+  assert.deepEqual(other.problems(), []);
+});
+
 test("whoever binds a request first does not choose another depositor's fallback, and the request is still paid once", async () => {
   const h = harness();
   let n = 0;
