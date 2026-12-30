@@ -257,10 +257,21 @@ cat > "$RUN/config.json" <<EOF
 }
 EOF
 echo "$OPERATOR_KEY" > "$RUN/operator.key"
-# The arca the daemon runs: the real one, through a wrapper that can stop the
-# daemon right after a payment and before the daemon records it.
+# Only the daemon uses this wrapper. Step 3 gates coin reads at a saved
+# leaf status. Step 4 kills the daemon after a send, before it records it.
 cat > "$RUN/arca-wrap.sh" <<EOF
 #!/usr/bin/env bash
+# LeafWallet runs arca --datadir DIR COMMAND. Refuse coins promptly so
+# balance (including reserve checks) and sync can still use the wallet.
+if [ "\$3" = coins ] && [ -f "$RUN/hold-leaf" ]; then
+  node -e '
+    const status = require("node:fs").readFileSync("hold-leaf", "utf8");
+    if (Object.values(require("./state.json").deposits).some(d => d.status === status)) {
+      console.error("holding " + status + " for the restart check");
+      process.exit(1);
+    }
+  ' || exit 1
+fi
 out=\$("$ARCA" "\$@"); rc=\$?
 printf '%s\n' "\$out"
 for a in "\$@"; do
