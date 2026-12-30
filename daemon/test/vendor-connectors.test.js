@@ -47,16 +47,18 @@ test("the vendored connector files are unchanged, from one commit", () => {
 test("the vendored connector files are seqdex-web's at the named commit", async (t) => {
   for (const rel of Object.keys(VENDORED)) {
     const { src, commit, body } = vendored(rel);
-    let upstream;
+    let status, upstream;
     try {
       const res = await fetch(`https://raw.githubusercontent.com/ConcatenaLabs/seqdex-web/${commit}/${src}`, {
         signal: AbortSignal.timeout(10_000),
       });
-      if (res.status !== 200) return t.skip(`${rel}: GitHub returned HTTP ${res.status}`);
-      upstream = Buffer.from(await res.arrayBuffer());
+      status = res.status;
+      if (status === 429 || status >= 500) return t.skip(`${rel}: GitHub returned HTTP ${status}`);
+      if (status === 200) upstream = Buffer.from(await res.arrayBuffer());
     } catch (e) {
       return t.skip(`${rel}: could not read from GitHub: ${e.message}`);
     }
+    assert.equal(status, 200, `${rel}: GitHub returned HTTP ${status}`);
     assert.ok(upstream.equals(body), `${rel} differs from seqdex-web ${src} at ${commit}`);
   }
 });

@@ -533,9 +533,12 @@ function walletNetwork(label) {
   return null;
 }
 function checkWalletNetwork(network, bridgeChainLabel) {
-  if (!String(network ?? "").trim()) return;
+  const gotRaw = String(network ?? "").trim().toLowerCase();
+  const expRaw = String(bridgeChainLabel ?? "").trim().toLowerCase();
+  if (!gotRaw || !expRaw || gotRaw === expRaw) return;
   const expected = walletNetwork(bridgeChainLabel);
-  if (!expected || walletNetwork(network) !== expected) {
+  if (expected === null) return;
+  if (walletNetwork(network) !== expected) {
     throw new Error(`Wallet network ${network} does not match the bridge (${bridgeChainLabel}). Check your wallet network.`);
   }
 }
