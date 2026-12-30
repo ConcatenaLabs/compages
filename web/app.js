@@ -496,9 +496,7 @@ const seqFields = {};
 // Each address field offers to fill itself from the visitor's Sequentia wallet, through the
 // connector layer SeqDEX uses (web/shared, vendored from seqdex-web). The wallets offered are the
 // daemon's setting (`walletConnectors` in /api/status). A wallet that injects window.sequentia
-// fills the fields as well, as it always has, whether or not the setting offers it. A Sequentia
-// wallet uses one tb1 address for Sequentia assets and for bitcoin, so the same address also fills
-// the Bitcoin destination of an unwrap.
+// fills the fields as well, as it always has, whether or not the setting offers it.
 const seqWallet = () => (window.sequentia?.isSequentia ? window.sequentia : null);
 const offeredConnectors = () => (Array.isArray(status?.walletConnectors) ? status.walletConnectors : []);
 let walletDoorP = null;
@@ -527,40 +525,82 @@ function fillAddress(btn, address) {
   input.value = address;
   input.dispatchEvent(new Event("input", { bubbles: true }));
 }
-// The injected wallet, as it always filled the fields: connect, then its default address.
+function walletNetwork(label) {
+  const name = String(label ?? "").trim().toLowerCase();
+  if (["main", "mainnet", "sequentia", "sequentia-mainnet"].includes(name)) return "mainnet";
+  if (["test", "testnet", "seq-test", "sequentia-testnet"].includes(name)) return "testnet";
+  if (["regtest", "elementsregtest", "sequentia-regtest"].includes(name)) return "regtest";
+  return null;
+}
+function checkWalletNetwork(network, bridgeChainLabel) {
+  if (!String(network ?? "").trim()) return;
+  const expected = walletNetwork(bridgeChainLabel);
+  if (!expected || walletNetwork(network) !== expected) {
+    throw new Error(`Wallet network ${network} does not match the bridge (${bridgeChainLabel}). Check your wallet network.`);
+  }
+}
+function pickWalletAddress(btn, connectorId, acct, bridgeChainLabel) {
+  checkWalletNetwork(acct?.network, bridgeChainLabel);
+  if (btn.hasAttribute("data-btc") || btn.dataset.fill === "unwrap-btcaddr") {
+    if (typeof acct?.btcAddress === "string" && acct.btcAddress.trim()) return acct.btcAddress.trim();
+    if (!["webwallet", "extension", "injected"].includes(connectorId)) {
+      throw new Error("This wallet did not provide a Bitcoin address. Paste your Bitcoin address directly.");
+    }
+  }
+  if (typeof acct?.address !== "string" || !acct.address.trim()) throw new Error("it returned no address");
+  return acct.address.trim();
+}
 async function fillFromInjected(btn, p) {
   const conn = await p.request({ method: "connect" });
-  let address = conn?.address ?? null;
+  checkWalletNetwork(conn?.network, status?.seqChainLabel);
+  let current;
   try {
-    const r = await p.request({ method: "getAddress", params: { confidential: false } });
-    if (r?.address) address = r.address;
+    current = await p.request({ method: "getAddress", params: { confidential: false } });
   } catch {
-    /* the address from connect is the same default address */
+    /* Older wallets only return the default address from connect. */
   }
-  if (!address) throw new Error("it returned no address");
-  fillAddress(btn, address);
+  const acct = {
+    address: current?.address || conn?.address,
+    btcAddress: current?.btcAddress || conn?.btcAddress,
+    network: current?.network || conn?.network,
+  };
+  fillAddress(btn, pickWalletAddress(btn, "injected", acct, status?.seqChainLabel));
 }
 // A wallet on a phone pairs first: a code to scan, or a link on the same phone.
 async function pairPhone(btn, c) {
-  const { uri, paired } = await c.pair();
+  document.querySelectorAll(".walletpair").forEach((el) => el.remove());
   const { default: qrcode } = await import("./shared/vendor/qrcode.mjs");
-  const q = qrcode(0, "L");
-  q.addData(uri);
-  q.make();
+  const { uri, paired } = await c.pair();
+  paired.catch(() => {}); // The wallet can answer after cancellation or timeout.
   const box = document.createElement("div");
-  box.className = "walletpair";
-  const img = document.createElement("img");
-  img.src = q.createDataURL(4, 8);
-  img.alt = "Pairing code";
-  const a = document.createElement("a");
-  a.href = uri;
-  a.textContent = "Open in the wallet on this phone";
-  box.append(img, a);
-  btn.closest(".labelrow").after(box);
-  walletNote(btn, "Scan the code with your wallet. Waiting for your wallet\u2026", false);
+  let timer;
   try {
-    await paired;
+    const q = qrcode(0, "L");
+    q.addData(uri);
+    q.make();
+    box.className = "walletpair";
+    const img = document.createElement("img");
+    img.src = q.createDataURL(4, 8);
+    img.alt = "Pairing code";
+    const a = document.createElement("a");
+    a.href = uri;
+    a.textContent = "Open in the wallet on this phone";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Cancel";
+    box.append(img, a, cancel);
+    btn.closest(".labelrow").after(box);
+    walletNote(btn, "Scan the code with your wallet. Waiting for your wallet\u2026", false);
+    const stopped = new Promise((_, reject) => {
+      cancel.addEventListener("click", () => reject(new Error("Pairing cancelled")), { once: true });
+      timer = setTimeout(() => reject(new Error("Pairing timed out")), 120_000);
+    });
+    await Promise.race([paired, stopped]);
+  } catch (e) {
+    c.forget(); // Close the pending relay subscription.
+    throw e;
   } finally {
+    clearTimeout(timer);
     box.remove();
   }
 }
@@ -571,23 +611,44 @@ async function fillFromConnector(btn, P, c) {
     walletNote(btn, "Your web wallet is opening in a new tab. Unlock it there, then press the button again.", false);
     return;
   }
+  if (c.id === "local" && !(await c.available())) {
+    throw new Error("The local wallet is unavailable. Start sequentia-connect and try again.");
+  }
   if (c.id === "phone" && !c.paired()) await pairPhone(btn, c);
   walletNote(btn, "Approve in your wallet.", false);
   const acct = await P.connect();
-  if (!acct?.address) throw new Error("it returned no address");
+  const address = pickWalletAddress(btn, c.id, acct, status?.seqChainLabel);
   walletNote(btn, "", false);
-  fillAddress(btn, acct.address);
+  fillAddress(btn, address);
 }
-async function fillFromSeqWallet(btn) {
-  btn.disabled = true;
+
+// The provider shares one chosen connector across all address fields.
+let walletFillBusy = false;
+function setWalletButtonsDisabled(busy) {
+  for (const b of document.querySelectorAll(".walletfill")) b.disabled = busy;
+}
+async function runWalletFill(btn, fill) {
+  if (walletFillBusy) return;
+  walletFillBusy = true;
   try {
+    document.querySelectorAll(".walletchoices").forEach((el) => el.remove());
+    setWalletButtonsDisabled(true);
+    await fill();
+  } catch (e) {
+    walletFailed(btn, e);
+  } finally {
+    walletFillBusy = false;
+    setWalletButtonsDisabled(false);
+  }
+}
+function fillFromSeqWallet(btn) {
+  return runWalletFill(btn, async () => {
     const injected = seqWallet();
     if (injected && !offeredConnectors().includes("extension")) return await fillFromInjected(btn, injected);
     const P = await walletDoor();
     const conns = P.connectors();
     if (conns.length === 1) return await fillFromConnector(btn, P, conns[0]);
     // Several offered: the visitor chooses, under the field's label.
-    document.querySelectorAll(".walletchoices").forEach((el) => el.remove());
     const list = document.createElement("div");
     list.className = "walletchoices";
     for (const c of conns) {
@@ -595,26 +656,17 @@ async function fillFromSeqWallet(btn) {
       b.type = "button";
       b.className = "walletfill";
       b.textContent = c.label;
-      b.addEventListener("click", async () => {
-        list.remove();
-        try {
-          await fillFromConnector(btn, P, c);
-        } catch (e) {
-          walletFailed(btn, e);
-        }
-      });
+      b.addEventListener("click", () => runWalletFill(btn, () => fillFromConnector(btn, P, c)));
       list.append(b);
     }
     btn.closest(".labelrow").after(list);
-  } catch (e) {
-    walletFailed(btn, e);
-  } finally {
-    btn.disabled = false;
-  }
+  });
 }
 function walletFailed(btn, e) {
   const m = e?.message ?? String(e);
-  if (/rejected/.test(m)) walletNote(btn, "You declined in the wallet. Nothing was filled.", true);
+  if (m === "Pairing cancelled") walletNote(btn, "Pairing cancelled. Nothing was filled.", false);
+  else if (m === "Pairing timed out") walletNote(btn, "Pairing timed out. Try again when your wallet is ready.", false);
+  else if (/rejected/.test(m)) walletNote(btn, "You declined in the wallet. Nothing was filled.", true);
   else if (/locked/.test(m)) walletNote(btn, "Unlock your wallet, then press the button again.", true);
   else walletNote(btn, `Your Sequentia wallet did not share an address: ${m}`, true);
 }

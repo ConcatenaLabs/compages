@@ -30,7 +30,7 @@ const MIME = {
 // config names the ones the page offers, in order; the web wallet alone when unset.
 export const WALLET_CONNECTORS = ["webwallet", "extension", "phone", "local"];
 export function walletConnectors(cfg) {
-  const list = cfg.walletConnectors ?? ["webwallet"];
+  const list = cfg.walletConnectors === undefined ? ["webwallet"] : cfg.walletConnectors;
   if (!Array.isArray(list)) throw new Error("walletConnectors must be a list");
   for (const c of list) {
     if (!WALLET_CONNECTORS.includes(c)) throw new Error(`walletConnectors: ${c} is not a connector (${WALLET_CONNECTORS.join(", ")})`);

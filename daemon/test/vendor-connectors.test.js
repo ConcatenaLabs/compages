@@ -28,6 +28,12 @@ function vendored(rel) {
 }
 
 test("the vendored connector files are unchanged, from one commit", () => {
+  const shared = path.join(WEB, "shared");
+  const files = fs.readdirSync(shared, { recursive: true })
+    .filter((rel) => !fs.lstatSync(path.join(shared, rel)).isDirectory())
+    .map((rel) => "shared/" + rel.split(path.sep).join("/"));
+  assert.deepEqual(files.sort(), Object.keys(VENDORED).sort());
+
   const commits = new Set();
   for (const [rel, want] of Object.entries(VENDORED)) {
     const { commit, body } = vendored(rel);
@@ -41,15 +47,17 @@ test("the vendored connector files are unchanged, from one commit", () => {
 test("the vendored connector files are seqdex-web's at the named commit", async (t) => {
   for (const rel of Object.keys(VENDORED)) {
     const { src, commit, body } = vendored(rel);
-    let res;
+    let upstream;
     try {
-      res = await fetch(`https://raw.githubusercontent.com/ConcatenaLabs/seqdex-web/${commit}/${src}`);
+      const res = await fetch(`https://raw.githubusercontent.com/ConcatenaLabs/seqdex-web/${commit}/${src}`, {
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (res.status !== 200) return t.skip(`${rel}: GitHub returned HTTP ${res.status}`);
+      upstream = Buffer.from(await res.arrayBuffer());
     } catch (e) {
-      t.skip(`GitHub unreachable: ${e.message}`);
-      return;
+      return t.skip(`${rel}: could not read from GitHub: ${e.message}`);
     }
-    assert.equal(res.status, 200, `${rel}: upstream ${src} at ${commit}`);
-    assert.ok(Buffer.from(await res.arrayBuffer()).equals(body), `${rel} differs from seqdex-web ${src} at ${commit}`);
+    assert.ok(upstream.equals(body), `${rel} differs from seqdex-web ${src} at ${commit}`);
   }
 });
 
@@ -58,6 +66,7 @@ test("walletConnectors: the web wallet by default, known connectors only", () =>
   assert.deepEqual(walletConnectors({ walletConnectors: ["webwallet", "phone", "webwallet"] }), ["webwallet", "phone"]);
   assert.throws(() => walletConnectors({ walletConnectors: ["ambra"] }), /not a connector/);
   assert.throws(() => walletConnectors({ walletConnectors: "webwallet" }), /must be a list/);
+  assert.throws(() => walletConnectors({ walletConnectors: null }), /must be a list/);
   // Every connector the setting accepts is one connectors.js defines.
   const src = vendored("shared/connectors.js").body.toString();
   for (const id of WALLET_CONNECTORS) assert.match(src, new RegExp(`id: '${id}'`), id);
