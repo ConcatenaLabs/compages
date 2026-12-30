@@ -265,12 +265,21 @@ cat > "$RUN/arca-wrap.sh" <<EOF
 # balance (including reserve checks) and sync can still use the wallet.
 if [ "\$3" = coins ] && [ -f "$RUN/hold-leaf" ]; then
   node -e '
-    const status = require("node:fs").readFileSync("hold-leaf", "utf8");
-    if (Object.values(require("./state.json").deposits).some(d => d.status === status)) {
+    const fs = require("node:fs");
+    const status = fs.readFileSync(process.argv[1], "utf8").trim();
+    if (!fs.existsSync(process.argv[2])) process.exit(0);
+    const state = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+    if (Object.values(state.deposits || {}).some(d => d.status === status)) {
       console.error("holding " + status + " for the restart check");
-      process.exit(1);
+      process.exit(42);
     }
-  ' || exit 1
+  ' "$RUN/hold-leaf" "$RUN/state.json"; hold_rc=\$?
+  if [ "\$hold_rc" -eq 42 ]; then
+    exit 1
+  elif [ "\$hold_rc" -ne 0 ]; then
+    echo "hold-leaf probe failed (exit \$hold_rc)" >&2
+    exit "\$hold_rc"
+  fi
 fi
 out=\$("$ARCA" "\$@"); rc=\$?
 printf '%s\n' "\$out"

@@ -446,9 +446,9 @@ try {
   console.log(`FAIL  ${e.message}`);
   failures++;
 } finally {
+  fs.rmSync(leafGate, { force: true });
   await stopChain();
   if (daemon && !exited(daemon)) process.kill(daemon.pid, "SIGTERM");
-  fs.rmSync(leafGate, { force: true });
 }
 console.log(`\n${failures ? `${failures} CHECK(S) FAILED` : "ALL LEAF CHECKS PASSED"} (${record.length} checks, ${at()})`);
 process.exit(failures ? 1 : 0);
