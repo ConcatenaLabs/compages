@@ -406,7 +406,6 @@ try {
 
   // ---------------- 4. the sweep burns the batch
   console.log(`\n-- ${at()} 4. the batch expires; its sweep burns it, the abandoned leaf with it`);
-  const before4 = await por(A);
   // 28 days to expiry, then the notice: the chain's median time moved on.
   await withChainPaused(() => chain.advance(28 * 86_400 + 3_600));
   const sup4 = await waitForSweep("the sweep's burn in a block", A);
@@ -416,9 +415,13 @@ try {
   check("the sweep burns the whole batch output, the abandoned leaf with it", BigInt(sweep.amount) === minted, `sweep ${sweep.txid} at ${sweepHeight} burns ${sweep.amount}`);
   evidence("issuer_supply after the sweep", sup4);
   const r4 = await backed("after the sweep", A);
+  const sweepRecorded = (r4.burnOnly?.burns ?? []).some((x) => x.ok && x.kind === "sweep" && x.txid === sweep.txid && BigInt(x.amount) === BigInt(sweep.amount));
   check("the supply fell by the burn, the abandoned leaf with it; what escrow must cover is still what the deposits minted",
-    BigInt(r4.chainCirculatingAtoms) === BigInt(before4.chainCirculatingAtoms) - BigInt(sweep.amount) && BigInt(r4.liabilityAtoms) === level0 && BigInt(r4.escrowedAtoms) === level0,
-    `supply ${before4.chainCirculatingAtoms} -> ${r4.chainCirculatingAtoms}, to back ${r4.liabilityAtoms}, escrow ${r4.escrowedAtoms}`);
+    sweepRecorded &&
+      BigInt(r4.chainCirculatingAtoms) === level0 + minted - BigInt(r4.burnOnly.burnedAtoms) &&
+      BigInt(r4.chainCirculatingAtoms) <= BigInt(r3.chainCirculatingAtoms) - BigInt(sweep.amount) &&
+      BigInt(r4.liabilityAtoms) === level0 && BigInt(r4.escrowedAtoms) === level0,
+    `supply ${r3.chainCirculatingAtoms} -> ${r4.chainCirculatingAtoms}, burned ${r4.burnOnly?.burnedAtoms} (sweep ${sweep.amount}, recorded ${sweepRecorded}), to back ${r4.liabilityAtoms}, escrow ${r4.escrowedAtoms}`);
   // Ethereum's clock to the chain's, so a snapshot height after the time
   // jump has a finalized Ethereum block after it.
   const ahead = (await seq("getblockchaininfo")).mediantime - Math.floor(Date.now() / 1000) + 600;
