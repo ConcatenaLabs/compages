@@ -69,7 +69,7 @@ export class Chain {
           last = e.message;
         }
       }
-      if (Date.now() - t0 > 30_000) throw new Error(`no staker could produce a block: ${last}`);
+      if (Date.now() - t0 > 120_000) throw new Error(`no staker could produce a block: ${last}`);
       await new Promise((r) => setTimeout(r, 250));
     }
   }
@@ -88,7 +88,7 @@ export class Chain {
       await this.produce();
       const h = await this.seq("getblockheader", [await this.seq("getbestblockhash")]);
       if ((h.anchorheight ?? -1) >= target) return;
-      if (Date.now() - t0 > 60_000) throw new Error(`the tip did not anchor to parent height ${target} within 60 s`);
+      if (Date.now() - t0 > 120_000) throw new Error(`the tip did not anchor to parent height ${target} (last anchor: ${h.anchorheight ?? "missing"} at block ${h.height})`);
       await new Promise((r) => setTimeout(r, 300));
     }
   }

@@ -18,6 +18,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(dirname "$HERE")"
+source "$HERE/wait-ready.sh"
 RUN="$HERE/run-leaf"
 
 : "${SEQUENTIAD_EXEC:?set SEQUENTIAD_EXEC to a sequentiad}"
@@ -71,7 +72,7 @@ echo "== anvil on $ANVIL_PORT"
 # One slot per epoch: anvil then finalizes a block two blocks behind its head.
 anvil --port $ANVIL_PORT --block-time 1 --slots-in-an-epoch 1 --silent &
 ANVIL_PID=$!
-for _ in $(seq 1 50); do cast block-number --rpc-url http://127.0.0.1:$ANVIL_PORT >/dev/null 2>&1 && break; sleep 0.2; done
+wait_ready cast block-number --rpc-url http://127.0.0.1:$ANVIL_PORT
 cd "$REPO/contracts"
 VAULT=$(forge create src/CompagesVault.sol:CompagesVault --rpc-url http://127.0.0.1:$ANVIL_PORT --private-key $OPERATOR_KEY --broadcast \
   --constructor-args $OWNER_ADDR $OPERATOR_ADDR $GUARDIAN_ADDR 3600 | awk '/Deployed to:/ {print $3}')
@@ -92,7 +93,7 @@ echo "   vault $VAULT, MUSD $MUSD, SUSD $SUSD"
 echo "== Bitcoin regtest parent"
 "$ELD" -datadir="$RUN/parent" -chain=regtest -rpcport=$PARENT_RPC -port=$(free_port) -listen=0 -rpcuser=e2e -rpcpassword=e2e \
   -disablewallet -txindex=1 -server -daemon -printtoconsole=0
-for _ in $(seq 1 100); do parcli getblockcount >/dev/null 2>&1 && break; sleep 0.3; done
+wait_ready parcli getblockcount
 parcli generatetodescriptor 10 'raw(51)' >/dev/null
 PARENT_GENESIS=$(parcli getblockhash 0)
 
@@ -108,7 +109,7 @@ echo "== Sequentia proof-of-stake regtest, anchored"
   -anyonecanspendaremine=1 -con_blocksubsidy=0 \
   -con_pos=1 -posvrf=1 -posaggcommittee=1 -poscommitteesize=3 -posslotinterval=1 -anchorpollinterval=1 \
   -anchorminconf=1 -acceptnonstdtxn=1 $(chain stakers) -fallbackfee=0.0001
-for _ in $(seq 1 100); do seqcli getblockcount >/dev/null 2>&1 && break; sleep 0.3; done
+wait_ready seqcli getblockcount
 seqcli createwallet miner >/dev/null
 seqcli createwallet compages >/dev/null
 seqcli createwallet user >/dev/null
@@ -142,7 +143,7 @@ S=$("$ARCA_BIN_DIR/arca-signer" --key-file "$RUN/arca/operator.key" --pubkey)
   --socket "$RUN/arca/signer.sock" --supervision-node "http://127.0.0.1:$SEQ_RPC/" --supervision-cookie "$RUN/arca/node.cookie" \
   > "$RUN/signer.log" 2>&1 &
 SIGNER_PID=$!
-for _ in $(seq 1 50); do [ -S "$RUN/arca/signer.sock" ] && break; sleep 0.2; done
+wait_ready test -S "$RUN/arca/signer.sock" || { tail -20 "$RUN/signer.log"; exit 1; }
 ( umask 077; echo "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about" > "$RUN/arca/wallet.mnemonic" )
 write_arcad_conf() { # <asset>... : the assets served
   {
@@ -185,8 +186,7 @@ write_arcad_conf() { # <asset>... : the assets served
 write_arcad_conf "$FEEX"
 RUST_LOG=info "$ARCA_BIN_DIR/arcad" "$RUN/arca/arcad.toml" > "$RUN/arcad.log" 2>&1 &
 ARCAD_PID=$!
-for _ in $(seq 1 100); do curl -s "http://127.0.0.1:$ARCAD_PORT/v1/info" >/dev/null 2>&1 && break; sleep 0.3; done
-curl -sf "http://127.0.0.1:$ARCAD_PORT/v1/info" >/dev/null || { echo "arcad did not start:"; tail -20 "$RUN/arcad.log"; exit 1; }
+wait_ready curl -fsS --max-time 5 "http://127.0.0.1:$ARCAD_PORT/v1/info" || { echo "arcad did not start:"; tail -20 "$RUN/arcad.log"; exit 1; }
 OP_ADDR=$("$ARCA_BIN_DIR/arcad" "$RUN/arca/arcad.toml" address 2>/dev/null | tail -1 | python3 -c "import json,sys;v=json.loads(sys.stdin.read());print(v if isinstance(v,str) else v['address'])")
 seqcli -rpcwallet=miner -named sendtoaddress address="$OP_ADDR" amount=10000 assetlabel="$FEEX" fee_asset_label="$FEEX" >/dev/null
 chain produce 1
