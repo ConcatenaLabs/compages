@@ -33,8 +33,14 @@ export function explicitCoin(u) {
   return !u.amountcommitment && !u.assetcommitment && zero(u.amountblinder) && zero(u.assetblinder);
 }
 
-/** The least age, in blocks, of a coin a mint spends. */
+/** The least and greatest BIP68 block age (`u16`) a mint spend can declare. */
 export const MIN_AGE = 2;
+export const MAX_AGE = 0xffff;
+
+export function clampMintAge(age) {
+  const n = Math.trunc(Number(age));
+  return n > MAX_AGE ? MAX_AGE : n;
+}
 
 /** Parameters of an instance, as numbers. */
 export function limits(instance) {
@@ -50,16 +56,17 @@ export function limits(instance) {
  *  to, as the covenant computes it; or `{ refused }` with the reason. */
 export function mintNext(instance, state, age, amount) {
   const { window, allowance } = limits(instance);
+  const d = clampMintAge(age);
   const x = BigInt(amount);
   if (state.armed) return { refused: "the mint limiter's brake is on" };
-  if (age < MIN_AGE) return { refused: `the limiter's coin is ${age} block(s) old; a mint needs ${MIN_AGE}`, waitBlocks: MIN_AGE - age };
-  const ended = state.elapsed + age >= window;
+  if (d < MIN_AGE) return { refused: `the limiter's coin is ${d} block(s) old; a mint needs ${MIN_AGE}`, waitBlocks: MIN_AGE - d };
+  const ended = state.elapsed + d >= window;
   const next = ended
     ? { minted: x, elapsed: 0, armed: 0 }
-    : { minted: BigInt(state.minted) + x, elapsed: state.elapsed + age, armed: 0 };
+    : { minted: BigInt(state.minted) + x, elapsed: state.elapsed + d, armed: 0 };
   if (next.minted > allowance) {
     if (x > allowance) return { refused: `a mint of ${x} is above the limiter's whole allowance of ${allowance}`, never: true };
-    const waitBlocks = ended ? 0 : window - state.elapsed - age;
+    const waitBlocks = ended ? 0 : window - state.elapsed - d;
     return {
       refused: `the window's allowance of ${allowance} is used (${state.minted} minted); the window ends in ${waitBlocks} block(s)`,
       waitBlocks,
@@ -372,7 +379,7 @@ export class MintLimiter {
     const to = address
       ? (await this.seq.node("validateaddress", { address })).scriptPubKey
       : await this.spkOf(await this.seq.call("getnewaddress"));
-    return this.build(mapping, "mint", { entropy: mapping.entropy, age, amount: String(sats), mint_to: to },
+    return this.build(mapping, "mint", { entropy: mapping.entropy, age: clampMintAge(age), amount: String(sats), mint_to: to },
       this.cfg.operatorMnemonicFile);
   }
 
