@@ -474,12 +474,11 @@ export class LeafDeposits {
    *  pays every Sequentia fee of the bridge: when they fall below a quarter of
    *  that, the wallet is topped up to it. Only when the leaf wallet's fee
    *  asset is the bridge's own (`seqFeeAsset`); otherwise its operator funds
-   *  it. A top-up that has not confirmed yet is waited for, and so is a
-   *  board still in the mempool, whose fee change the wallet does not count
-   *  until it confirms. Every top-up is recorded (`leafFeeTopUps`). */
+   *  it. Wait for the previous top-up and any board's fee change to
+   *  confirm. Every top-up is recorded (`leafFeeTopUps`). */
   async topUpFees() {
     const boards = BigInt(this.c.feeTopUpBoards ?? 50);
-    if (!boards || !this.bridge.limiter) return;
+    if (!boards || !this.bridge.limiter || this.lastSyncError) return;
     if (Date.now() - (this._feeCheckedAt ?? 0) < (this.c.feeCheckMs ?? 300_000)) return;
     this._feeCheckedAt = Date.now();
     try {
@@ -496,15 +495,27 @@ export class LeafDeposits {
         const t = await this.bridge.seq.call("gettransaction", { txid: last.txid }).catch(() => null);
         if (!t || (t.confirmations ?? 0) < 1) return;
       }
-      // A board's fee change is on the chain only once the board confirms:
-      // until then the wallet reads its fee coins short. No top-up while a
-      // board of a deposit under way waits in the mempool.
-      for (const d of Object.values(this.s.deposits ?? {}).filter((d) => LEAF_STATES.includes(d.status))) {
+      // On restart boardStep may still have to recover the board. A miss
+      // in the mempool alone cannot establish that its change confirmed.
+      let checkChange = false;
+      for (const d of Object.values(this.s.deposits ?? {})) {
+        if (d.status !== "leaf_minted" && d.status !== "leaf_boarding") continue;
+        if (d.steps?.pendingLeafBoard) return;
+        if (d.status === "leaf_minted" && !d.steps?.leafBoard) continue;
         const txid = d.steps?.leafBoard?.txid;
-        if (txid && (await this.bridge.seq.node("getmempoolentry", { txid }).then(() => true, () => false))) return;
+        if (!txid) return;
+        const tx = await this.bridge.seq.node("getrawtransaction", { txid, verbose: true });
+        if (!(tx.confirmations > 0)) return;
+        checkChange = true;
       }
       const target = BigInt(await this.bridge.limiter.feeAtoms(1000)) * boards;
-      const have = holdingOf(await this.wallet.balance(), id).onchain;
+      let have = holdingOf(await this.wallet.balance(), id).onchain;
+      // The board or top-up may have confirmed after advance's sync. Only
+      // act on a shortfall that survives a sync after those confirmations.
+      if (have * 4n < target && (last || checkChange)) {
+        if ((await this.syncNow()).error) return;
+        have = holdingOf(await this.wallet.balance(), id).onchain;
+      }
       if (have * 4n >= target) {
         delete this.feeTopUpError;
         return;
