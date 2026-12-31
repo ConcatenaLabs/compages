@@ -133,6 +133,23 @@ export function takesFromRefusal(message) {
   return m ? { paid: BigInt(m[1]), takes: BigInt(m[2]) } : null;
 }
 
+/** Arca's finality note names the board transaction. Operator credit
+ *  notes name the leaf, and an exit can name a different transaction. */
+function boardTxid(coin) {
+  const outpoint = typeof coin.outpoint === "string" ? /^([0-9a-f]{64}):\d+$/.exec(coin.outpoint)?.[1] : coin.outpoint?.txid;
+  for (const id of [coin.txid, outpoint]) {
+    if (typeof id === "string" && HEX64.test(id) && id !== coin.leaf_id) return id;
+  }
+  const id = /(?:^|; )waiting: ([0-9a-f]{64}) is (?:in_mempool|not_in_chain|unsettled|settled|final)\b/.exec(coin.note)?.[1];
+  return id && id !== coin.leaf_id ? id : null;
+}
+
+/** Arca can still be waiting for operator credit after the board is final. */
+function boardOnChain(coin) {
+  if (coin.state === "exiting" || coin.state === "exited") return true;
+  return /(?:^|; )(?:waiting: )?the operator (?:has not credited|will not credit) board /.test(coin.note);
+}
+
 /** Atoms by state of one asset in an `arca balance` answer, plus its
  *  on-chain coins, and their total. */
 export function holdingOf(balance, assetId) {
@@ -468,6 +485,29 @@ export class LeafDeposits {
     return (this._feeId = id);
   }
 
+  /** Whether a fresh sync can count this board's fee change. */
+  async boardChangeConfirmed(dep) {
+    const board = dep.steps?.leafBoard;
+    let txid = board?.txid;
+    // Older recoveries could record the leaf id as the txid.
+    if (!txid || txid === board.leafId) {
+      const coin = board && await this.coinOf(dep);
+      txid = coin && boardTxid(coin);
+      if (!txid) {
+        if (coin && boardOnChain(coin)) return true;
+        this.log(`${dep.tag}: deferring the leaf wallet fee top-up: no board txid yet (${coin?.state ?? "coin missing"})`);
+        return false;
+      }
+    }
+    try {
+      const tx = await this.bridge.seq.node("getrawtransaction", { txid, verbose: true });
+      return tx.confirmations > 0;
+    } catch (e) {
+      if (e.code !== -5) throw e;
+      return false; // Not broadcast or visible yet.
+    }
+  }
+
   /** Keeps the leaf wallet's on-chain fee coins at about `feeTopUpBoards`
    *  boards' worth (1,000 vbytes each at the node's fee rate now, about three
    *  boards apiece), from the node wallet's own stock of the fee asset, which
@@ -502,10 +542,7 @@ export class LeafDeposits {
         if (d.status !== "leaf_minted" && d.status !== "leaf_boarding") continue;
         if (d.steps?.pendingLeafBoard) return;
         if (d.status === "leaf_minted" && !d.steps?.leafBoard) continue;
-        const txid = d.steps?.leafBoard?.txid;
-        if (!txid) return;
-        const tx = await this.bridge.seq.node("getrawtransaction", { txid, verbose: true });
-        if (!(tx.confirmations > 0)) return;
+        if (!(await this.boardChangeConfirmed(d))) return;
         checkChange = true;
       }
       const target = BigInt(await this.bridge.limiter.feeAtoms(1000)) * boards;
@@ -658,8 +695,7 @@ export class LeafDeposits {
     for (const c of coins) {
       if (c.kind !== "board" || before.has(c.leaf_id) || taken.has(c.leaf_id)) continue;
       if (c.asset === dep.assetId && String(c.value) === String(dep.sats) && c.state !== "lost") {
-        const txid = /([0-9a-f]{64})/.exec(String(c.note ?? ""))?.[1] ?? null;
-        return { txid, leafId: c.leaf_id, recovered: true };
+        return { txid: boardTxid(c), leafId: c.leaf_id, recovered: true };
       }
     }
     return null;
@@ -689,7 +725,9 @@ export class LeafDeposits {
       this.bridge.state.save();
       return;
     }
-    if (!dep.steps.leafBoard.leafId) dep.steps.leafBoard.leafId = coin.leaf_id;
+    const board = dep.steps.leafBoard;
+    if (!board.leafId) board.leafId = coin.leaf_id;
+    if (!board.txid || board.txid === board.leafId) board.txid = boardTxid(coin);
     if (coin.state === "lost") {
       // A lost board spent nothing that stays spent: its coins are on the
       // chain again, and the deposit boards again.
@@ -701,7 +739,13 @@ export class LeafDeposits {
       return;
     }
     if (coin.state !== "live") {
-      dep.waiting = `the board is ${coin.state}: the operator credits it once its transaction is final`;
+      if (boardOnChain(coin)) {
+        const waiting = `the board is ${coin.state}: ${coin.note || "the wallet is taking it on-chain"}`;
+        if (dep.waiting !== waiting) this.log(`${dep.tag}: ${waiting}`);
+        dep.waiting = waiting;
+      } else {
+        dep.waiting = `the board is ${coin.state}: the operator credits it once its transaction is final`;
+      }
       this.bridge.state.save();
       return;
     }
