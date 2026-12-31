@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mintNext, limits, limiterView, explicitCoin, MIN_AGE, MintLimiter } from "../lib/limiter.js";
+import { mintNext, limits, limiterView, explicitCoin, MIN_AGE, MAX_AGE, clampMintAge, MintLimiter } from "../lib/limiter.js";
 
 // The instance of sequentia-contracts' m1 harness test: a window of 20
 // blocks, an allowance of 1,000,000,000 atoms.
@@ -90,6 +90,27 @@ test("the token's supply of a supervised issuance is read from the wallet's reco
   const lim = new MintLimiter({ seqFeeAsset: "aa".repeat(32), mintLimiter: { tool: "t", operatorMnemonicFile: "f", coldKey: "k", windowBlocks: 1440, recoveryDelay: 1182 } }, seq);
   assert.equal(await lim.tokenSupply(mapping), 100_000_000n);
   await assert.rejects(lim.tokenSupply({ ...mapping, reissuanceToken: "ee".repeat(32) }), /does not issue token/);
+});
+
+test("a coin older than 65,535 blocks clamps to BIP68 u16 max (0xffff) instead of overflowing the tool", async () => {
+  assert.equal(MAX_AGE, 0xffff);
+  assert.equal(clampMintAge(96_000), 0xffff);
+  assert.equal(clampMintAge(42), 42);
+  const maxWindowInst = { ...instance, params: { ...instance.params, WINDOW: "ffff" } };
+  assert.deepEqual(mintNext(maxWindowInst, s(1_000_000_000, 866), 96_000, 57_090_000n), { next: s(57_090_000, 0) });
+
+  let captured = null;
+  const lim = new MintLimiter(
+    { seqFeeAsset: "aa".repeat(32), mintLimiter: { tool: "t", operatorMnemonicFile: "f", coldKey: "k", windowBlocks: 1440, recoveryDelay: 1182 } },
+    { node: async (m) => (m === "validateaddress" ? { scriptPubKey: "5120" + "11".repeat(32) } : {}) }
+  );
+  lim.build = async (_m, path, fields) => {
+    captured = { path, fields };
+    return { txid: "00".repeat(32), hex: "00", vsize: 100, reply: {} };
+  };
+  await lim.buildMint({ entropy: "22".repeat(32) }, 96_543, 57_090_000_000n, "tb1qexample");
+  assert.equal(captured.path, "mint");
+  assert.equal(captured.fields.age, 0xffff);
 });
 
 // A tool that exits before reading its request reports its own error; the
