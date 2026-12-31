@@ -159,6 +159,7 @@ test("a board whose answer was lost is found in the wallet, never made twice", a
   await h.leaves.step(dep);
   assert.equal(dep.status, "leaf_boarding");
   assert.equal(dep.steps.leafBoard.leafId, "board1");
+  assert.equal(dep.steps.leafBoard.txid, "9".repeat(64));
   assert.equal(h.wallet.calls.filter((c) => c[0] === "board").length, 1);
   // A crash after the marker and before the answer: the restart looks first.
   const h2 = harness();
@@ -275,11 +276,12 @@ test("the leaf wallet's fee coins are topped up from the bridge's own fee asset,
   assert.equal(sent.length, 1);
   assert.equal(sent[0].amount, "0.00040000");
   assert.equal(sent[0].assetlabel, FEE);
-  await h.leaves.topUpFees(); // the top-up is not confirmed: waits
+  const restarted = new LeafDeposits(h.bridge, h.wallet);
+  await restarted.advance(); // the top-up is not confirmed: waits
   assert.equal(sent.length, 1);
   confirmations = 1;
   h.wallet.balance = async () => ({ sequentia_onchain: { [FEE]: "50000" } });
-  await h.leaves.topUpFees(); // enough now
+  await restarted.advance(); // enough now
   assert.equal(sent.length, 1);
   h.bridge.cfg.leafWallet.feeAsset = "e".repeat(64);
   const other = new LeafDeposits(h.bridge, h.wallet);
@@ -289,20 +291,188 @@ test("the leaf wallet's fee coins are topped up from the bridge's own fee asset,
   assert.equal(sent.length, 1);
 });
 
-test("no fee top-up while a board waits in the mempool: its fee change is not counted yet", async () => {
+for (const [source, refreshed, expected] of [
+  ["board", 49000, []],
+  ["top-up", 50000, []],
+  ["board", 10000, ["0.00040000"]],
+]) {
+  test(`restart counts ${refreshed} fee atoms when the ${source} confirms after the first sync`, async () => {
+    const h = harness();
+    h.bridge.limiter.feeAtoms = async (v) => v;
+    h.data.leafFeeTopUps = source === "top-up" ? [{ txid: "topup1" }] : [];
+    if (source === "board") {
+      const dep = await mintedDeposit(h);
+      await h.leaves.step(dep);
+    }
+    let confirmed = false;
+    let balance = 0;
+    const sent = [];
+    h.wallet.sync = async () => {
+      if (confirmed) balance = refreshed;
+      return { out: {} };
+    };
+    h.wallet.balance = async () => ({ sequentia_onchain: { [h.bridge.cfg.seqFeeAsset]: String(balance) } });
+    const confirm = async (method) => {
+      confirmed = true;
+      if (method === "getmempoolentry") throw new Error("Transaction not in mempool");
+      return { confirmations: 1 };
+    };
+    h.bridge.seq = {
+      node: confirm,
+      call: async (method, p) => {
+        if (method === "gettransaction") return confirm(method);
+        assert.equal(method, "sendtoaddress");
+        sent.push(p.amount);
+        return "topup2";
+      },
+    };
+    const before = h.data.leafFeeTopUps.length;
+    const restarted = new LeafDeposits(h.bridge, h.wallet);
+    await restarted.advance();
+    assert.deepEqual(sent, expected);
+    assert.equal(balance, refreshed);
+    assert.equal(h.data.leafFeeTopUps.length, before + expected.length);
+    assert.deepEqual(restarted.problems(), []);
+  });
+}
+
+test("restart waits for a pending board to be recovered even when its coin has no txid", async () => {
   const h = harness();
-  const FEE = "f".repeat(64);
+  const dep = await mintedDeposit(h);
+  dep.steps.pendingLeafBoard = { at: "t", boardsBefore: [] };
+  h.wallet.coinsList.push({ leaf_id: "boardX", kind: "board", asset: ASSET, value: dep.sats, state: "pending" });
+  h.bridge.cfg.leafWallet.feeCheckMs = 0;
+  h.bridge.limiter.feeAtoms = async (v) => v;
+  const sent = [];
+  h.bridge.seq = { call: async (method) => sent.push(method) };
+  const restarted = new LeafDeposits(h.bridge, h.wallet);
+  await restarted.advance();
+  assert.equal(dep.status, "leaf_boarding");
+  assert.equal(dep.steps.leafBoard.txid, null);
+  await restarted.advance();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(restarted.problems(), []);
+});
+
+async function lowFeeWallet() {
+  const h = harness();
+  const dep = await mintedDeposit(h);
+  const sent = [];
+  h.bridge.cfg.leafWallet.feeCheckMs = 0;
+  h.bridge.limiter.feeAtoms = async (v) => v;
+  h.bridge.seq = {
+    node: async () => ({ confirmations: 1 }),
+    call: async (method, p) => {
+      sent.push([method, p.amount]);
+      return "topup1";
+    },
+  };
+  return { ...h, dep, sent };
+}
+
+for (const [code, message] of [
+  [-5, "No such mempool or blockchain transaction"],
+  [-28, "Loading wallet"],
+]) {
+  test(`board lookup error ${code} defers the top-up${code === -5 ? " quietly" : " with a warning"}`, async () => {
+    const { bridge, leaves, dep, sent } = await lowFeeWallet();
+    await leaves.step(dep);
+    const queries = [];
+    bridge.seq.node = async (method, params) => {
+      queries.push([method, params]);
+      throw Object.assign(new Error(message), { code });
+    };
+    await leaves.topUpFees();
+    assert.deepEqual(queries, [["getrawtransaction", { txid: dep.steps.leafBoard.txid, verbose: true }]]);
+    assert.deepEqual(sent, []);
+    assert.equal(leaves.feeTopUpError, code === -5 ? undefined : message);
+    assert.deepEqual(leaves.problems().map((p) => p.key), code === -5 ? [] : ["leaf:fees"]);
+  });
+}
+
+test("a failed sync after board confirmation defers the top-up", async () => {
+  const { leaves, wallet, dep, sent } = await lowFeeWallet();
+  await leaves.step(dep);
+  let syncs = 0;
+  wallet.sync = async () => (++syncs === 1 ? { out: {} } : { error: { message: "offline" } });
+  await leaves.advance();
+  assert.equal(syncs, 2);
+  assert.deepEqual(sent, []);
+  assert.equal(leaves.lastSyncError, "offline");
+  assert.equal(leaves.feeTopUpError, undefined);
+});
+
+test("a minted deposit with no board can still fund its first board", async () => {
+  const { leaves, dep, sent } = await lowFeeWallet();
+  assert.equal(dep.status, "leaf_minted");
+  assert.equal(dep.steps.leafBoard, undefined);
+  await leaves.topUpFees();
+  assert.deepEqual(sent, [["sendtoaddress", "0.00050000"]]);
+});
+
+test("recovery distinguishes an uncredited board's leaf id from its transaction", async () => {
+  const { leaves, wallet, dep, sent, bridge } = await lowFeeWallet();
+  const leaf = "1".repeat(64);
+  const coin = { leaf_id: leaf, kind: "board", asset: ASSET, value: dep.sats, state: "pending", note: `waiting: the operator has not credited board ${leaf}` };
+  wallet.coinsList.push(coin);
+  dep.steps.pendingLeafBoard = { boardsBefore: [] };
+  await leaves.step(dep);
+  assert.equal(dep.steps.leafBoard.txid, null);
+  const queries = [];
+  bridge.seq.node = async (method) => queries.push(method);
+  dep.steps.leafBoard.txid = leaf; // A restart with the old recovery result.
+  await leaves.advance();
+  assert.equal(dep.steps.leafBoard.txid, null);
+  assert.deepEqual(queries, []);
+  assert.deepEqual(sent, [["sendtoaddress", "0.00050000"]]);
+});
+
+test("an exiting board without a txid does not block fee coins for other assets", async () => {
+  const { leaves, wallet, dep, sent } = await lowFeeWallet();
+  dep.steps.pendingLeafBoard = { boardsBefore: [] };
+  wallet.coinsList.push({ leaf_id: "boardX", kind: "board", asset: ASSET, value: dep.sats, state: "exiting", note: "its exit has started" });
+  await leaves.step(dep);
+  await leaves.advance();
+  assert.equal(dep.steps.leafBoard.txid, null);
+  assert.equal(dep.status, "leaf_boarding");
+  assert.match(dep.waiting, /exiting/);
+  assert.deepEqual(sent, [["sendtoaddress", "0.00050000"]]);
+});
+
+test("board recovery prefers the coin's transaction fields and picks up a later txid", async () => {
+  const h = harness();
+  const dep = await mintedDeposit(h);
+  const txid = "8".repeat(64);
+  const coin = { leaf_id: "boardX", kind: "board", asset: ASSET, value: dep.sats, state: "pending", note: `waiting: ${"9".repeat(64)} is in_mempool` };
+  h.wallet.coinsList.push(coin);
+  coin.txid = txid;
+  assert.equal((await h.leaves.findBoard(dep)).txid, txid);
+  delete coin.txid;
+  coin.outpoint = `${txid}:0`;
+  assert.equal((await h.leaves.findBoard(dep)).txid, txid);
+  delete coin.outpoint;
+  coin.note = "registering";
+  dep.steps.pendingLeafBoard = { boardsBefore: [] };
+  await h.leaves.step(dep);
+  assert.equal(dep.steps.leafBoard.txid, null);
+  coin.outpoint = { txid, vout: 0 };
+  await h.leaves.step(dep);
+  assert.equal(dep.steps.leafBoard.txid, txid);
+});
+
+test("restart waits for a board to confirm and still tops up a genuinely empty wallet", async () => {
+  const h = harness();
+  const dep = await mintedDeposit(h);
+  await h.leaves.step(dep);
   const sent = [];
   let pooled = true;
   h.bridge.cfg.leafWallet.feeCheckMs = 0;
   h.bridge.limiter = { feeAtoms: async (v) => v };
   h.bridge.seq = {
     node: async (m, p) => {
-      if (m === "getmempoolentry") {
-        if (pooled && p.txid === "board1") return { vsize: 400 };
-        throw new Error("Transaction not in mempool");
-      }
-      return {};
+      assert.equal(m, "getrawtransaction");
+      assert.deepEqual(p, { txid: dep.steps.leafBoard.txid, verbose: true });
+      return pooled ? {} : { confirmations: 1 };
     },
     call: async (m, p) => {
       if (m === "sendtoaddress") {
@@ -313,14 +483,30 @@ test("no fee top-up while a board waits in the mempool: its fee change is not co
       throw new Error(m);
     },
   };
-  h.data.deposits = { 1: { key: "1", status: "leaf_boarding", steps: { leafBoard: { txid: "board1" } } } };
+  const restarted = new LeafDeposits(h.bridge, h.wallet);
   // The board spent the wallet's fee coins; its change waits with it.
-  h.wallet.balance = async () => ({ sequentia_onchain: {} });
-  await h.leaves.topUpFees();
+  await restarted.advance();
   assert.equal(sent.length, 0, "no top-up while the board is in the mempool");
   pooled = false;
-  await h.leaves.topUpFees();
-  assert.equal(sent.length, 1, "topped up once the board is out of the mempool and the coins are still short");
+  await restarted.advance();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].amount, "0.00050000");
+});
+
+test("a failed startup sync defers the fee check until a successful sync shows a real shortfall", async () => {
+  const h = harness();
+  const sent = [];
+  h.bridge.limiter.feeAtoms = async (v) => v;
+  h.bridge.seq = { call: async (method, p) => sent.push(p) };
+  h.bridge.cfg.leafWallet.syncMinMs = 0;
+  h.wallet.sync = async () => ({ error: { message: "offline" } });
+  await h.leaves.advance();
+  assert.equal(sent.length, 0);
+  h.wallet.sync = async () => ({ out: {} });
+  h.wallet.balance = async () => ({ sequentia_onchain: { [h.bridge.cfg.seqFeeAsset]: "10000" } });
+  await h.leaves.advance();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].amount, "0.00040000");
 });
 
 test("a transient fee top-up failure clears once balance is confirmed sufficient, without sending a top-up", async () => {
@@ -365,13 +551,7 @@ test("fee top-up error stays active during ongoing failures or unverified early 
   h.bridge.cfg.leafWallet.feeCheckMs = 0;
   h.bridge.limiter = { feeAtoms: async (v) => v }; // 50,000 target
   h.bridge.seq = {
-    node: async (m, p) => {
-      if (m === "getmempoolentry") {
-        if (pooled && p.txid === "board1") return { vsize: 400 };
-        throw new Error("Transaction not in mempool");
-      }
-      return {};
-    },
+    node: async () => ({ confirmations: pooled ? 0 : 1 }),
     call: async (m) => {
       if (m === "gettransaction") return { confirmations };
       if (m === "sendtoaddress") {

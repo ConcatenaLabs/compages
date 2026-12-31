@@ -133,6 +133,23 @@ export function takesFromRefusal(message) {
   return m ? { paid: BigInt(m[1]), takes: BigInt(m[2]) } : null;
 }
 
+/** Arca's finality note names the board transaction. Operator credit
+ *  notes name the leaf, and an exit can name a different transaction. */
+function boardTxid(coin) {
+  const outpoint = typeof coin.outpoint === "string" ? /^([0-9a-f]{64}):\d+$/.exec(coin.outpoint)?.[1] : coin.outpoint?.txid;
+  for (const id of [coin.txid, outpoint]) {
+    if (typeof id === "string" && HEX64.test(id) && id !== coin.leaf_id) return id;
+  }
+  const id = /(?:^|; )waiting: ([0-9a-f]{64}) is (?:in_mempool|not_in_chain|unsettled|settled|final)\b/.exec(coin.note)?.[1];
+  return id && id !== coin.leaf_id ? id : null;
+}
+
+/** Arca can still be waiting for operator credit after the board is final. */
+function boardOnChain(coin) {
+  if (coin.state === "exiting" || coin.state === "exited") return true;
+  return /(?:^|; )(?:waiting: )?the operator (?:has not credited|will not credit) board /.test(coin.note);
+}
+
 /** Atoms by state of one asset in an `arca balance` answer, plus its
  *  on-chain coins, and their total. */
 export function holdingOf(balance, assetId) {
@@ -468,18 +485,40 @@ export class LeafDeposits {
     return (this._feeId = id);
   }
 
+  /** Whether a fresh sync can count this board's fee change. */
+  async boardChangeConfirmed(dep) {
+    const board = dep.steps?.leafBoard;
+    let txid = board?.txid;
+    // Older recoveries could record the leaf id as the txid.
+    if (!txid || txid === board.leafId) {
+      const coin = board && await this.coinOf(dep);
+      txid = coin && boardTxid(coin);
+      if (!txid) {
+        if (coin && boardOnChain(coin)) return true;
+        this.log(`${dep.tag}: deferring the leaf wallet fee top-up: no board txid yet (${coin?.state ?? "coin missing"})`);
+        return false;
+      }
+    }
+    try {
+      const tx = await this.bridge.seq.node("getrawtransaction", { txid, verbose: true });
+      return tx.confirmations > 0;
+    } catch (e) {
+      if (e.code !== -5) throw e;
+      return false; // Not broadcast or visible yet.
+    }
+  }
+
   /** Keeps the leaf wallet's on-chain fee coins at about `feeTopUpBoards`
    *  boards' worth (1,000 vbytes each at the node's fee rate now, about three
    *  boards apiece), from the node wallet's own stock of the fee asset, which
    *  pays every Sequentia fee of the bridge: when they fall below a quarter of
    *  that, the wallet is topped up to it. Only when the leaf wallet's fee
    *  asset is the bridge's own (`seqFeeAsset`); otherwise its operator funds
-   *  it. A top-up that has not confirmed yet is waited for, and so is a
-   *  board still in the mempool, whose fee change the wallet does not count
-   *  until it confirms. Every top-up is recorded (`leafFeeTopUps`). */
+   *  it. Wait for the previous top-up and any board's fee change to
+   *  confirm. Every top-up is recorded (`leafFeeTopUps`). */
   async topUpFees() {
     const boards = BigInt(this.c.feeTopUpBoards ?? 50);
-    if (!boards || !this.bridge.limiter) return;
+    if (!boards || !this.bridge.limiter || this.lastSyncError) return;
     if (Date.now() - (this._feeCheckedAt ?? 0) < (this.c.feeCheckMs ?? 300_000)) return;
     this._feeCheckedAt = Date.now();
     try {
@@ -496,15 +535,24 @@ export class LeafDeposits {
         const t = await this.bridge.seq.call("gettransaction", { txid: last.txid }).catch(() => null);
         if (!t || (t.confirmations ?? 0) < 1) return;
       }
-      // A board's fee change is on the chain only once the board confirms:
-      // until then the wallet reads its fee coins short. No top-up while a
-      // board of a deposit under way waits in the mempool.
-      for (const d of Object.values(this.s.deposits ?? {}).filter((d) => LEAF_STATES.includes(d.status))) {
-        const txid = d.steps?.leafBoard?.txid;
-        if (txid && (await this.bridge.seq.node("getmempoolentry", { txid }).then(() => true, () => false))) return;
+      // On restart boardStep may still have to recover the board. A miss
+      // in the mempool alone cannot establish that its change confirmed.
+      let checkChange = false;
+      for (const d of Object.values(this.s.deposits ?? {})) {
+        if (d.status !== "leaf_minted" && d.status !== "leaf_boarding") continue;
+        if (d.steps?.pendingLeafBoard) return;
+        if (d.status === "leaf_minted" && !d.steps?.leafBoard) continue;
+        if (!(await this.boardChangeConfirmed(d))) return;
+        checkChange = true;
       }
       const target = BigInt(await this.bridge.limiter.feeAtoms(1000)) * boards;
-      const have = holdingOf(await this.wallet.balance(), id).onchain;
+      let have = holdingOf(await this.wallet.balance(), id).onchain;
+      // The board or top-up may have confirmed after advance's sync. Only
+      // act on a shortfall that survives a sync after those confirmations.
+      if (have * 4n < target && (last || checkChange)) {
+        if ((await this.syncNow()).error) return;
+        have = holdingOf(await this.wallet.balance(), id).onchain;
+      }
       if (have * 4n >= target) {
         delete this.feeTopUpError;
         return;
@@ -647,8 +695,7 @@ export class LeafDeposits {
     for (const c of coins) {
       if (c.kind !== "board" || before.has(c.leaf_id) || taken.has(c.leaf_id)) continue;
       if (c.asset === dep.assetId && String(c.value) === String(dep.sats) && c.state !== "lost") {
-        const txid = /([0-9a-f]{64})/.exec(String(c.note ?? ""))?.[1] ?? null;
-        return { txid, leafId: c.leaf_id, recovered: true };
+        return { txid: boardTxid(c), leafId: c.leaf_id, recovered: true };
       }
     }
     return null;
@@ -678,7 +725,9 @@ export class LeafDeposits {
       this.bridge.state.save();
       return;
     }
-    if (!dep.steps.leafBoard.leafId) dep.steps.leafBoard.leafId = coin.leaf_id;
+    const board = dep.steps.leafBoard;
+    if (!board.leafId) board.leafId = coin.leaf_id;
+    if (!board.txid || board.txid === board.leafId) board.txid = boardTxid(coin);
     if (coin.state === "lost") {
       // A lost board spent nothing that stays spent: its coins are on the
       // chain again, and the deposit boards again.
@@ -690,7 +739,13 @@ export class LeafDeposits {
       return;
     }
     if (coin.state !== "live") {
-      dep.waiting = `the board is ${coin.state}: the operator credits it once its transaction is final`;
+      if (boardOnChain(coin)) {
+        const waiting = `the board is ${coin.state}: ${coin.note || "the wallet is taking it on-chain"}`;
+        if (dep.waiting !== waiting) this.log(`${dep.tag}: ${waiting}`);
+        dep.waiting = waiting;
+      } else {
+        dep.waiting = `the board is ${coin.state}: the operator credits it once its transaction is final`;
+      }
       this.bridge.state.save();
       return;
     }
