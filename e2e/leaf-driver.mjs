@@ -98,6 +98,18 @@ async function killDaemon() {
 const stateNow = () => JSON.parse(fs.readFileSync(`${RUN}/state.json`, "utf8"));
 const depByTx = (hash, seen) => findDeposit(stateNow().deposits, hash, seen);
 
+const leafGate = `${RUN}/hold-leaf`;
+async function waitForLeafGate(hash, status) {
+  const d = await waitFor(status, (seen) => {
+    const dep = depByTx(hash, seen);
+    // Return past states too: waitFor retries exceptions from the probe.
+    if (dep?.status === status || ["leaf_boarding", "leaf_paying", "leaf_held", "minted"].includes(dep?.status)) return dep;
+  }, { every: 100 });
+  if (d.status !== status || Boolean(d.steps?.leafBoard) !== (status === "leaf_boarding") || d.leaf?.paid) {
+    throw new Error(`expected ${hash} held at ${status}, got ${d.status} (board=${Boolean(d.steps?.leafBoard)}, paid=${Boolean(d.leaf?.paid)})`);
+  }
+}
+
 async function porOf(assetId) {
   const r = await api(`por?asset=${assetId}`);
   return r.body.assets?.[0];
@@ -203,17 +215,22 @@ try {
   check("the intent binds the request to a fresh address", Boolean(it1.seqAddress) && it1.assetId === A && it1.fallback?.kind === "refund", `${it1.seqAddress}`);
   const again = (await post("leaf/intent", { request: good, token: E.MUSD })).body;
   check("asking again answers the same address", again.seqAddress === it1.seqAddress);
+  // boardStep needs coins for boardIds before it can board. After boarded
+  // saves leaf_boarding, awaitBoard needs coins again before it can pay.
+  // Keep each gate closed through the restart and its reserve check.
+  fs.writeFileSync(leafGate, "leaf_minted");
   const tDeposit = Date.now();
   const d1 = await deposit(25_000_000n, it1.seqAddress);
   const SATS1 = 2_500_000_000n;
-  await waitFor("the mint into the leaf wallet", (seen) => depByTx(d1.hash, seen)?.status === "leaf_minted", { every: 100 });
+  await waitForLeafGate(d1.hash, "leaf_minted");
   const tMinted = Date.now();
   await reconciles("after the mint, before the board", A, { owedAtoms: SATS1 });
   await killDaemon();
   check("killed with the deposit minted and not boarded", depByTx(d1.hash).status === "leaf_minted", depByTx(d1.hash).status);
   await startDaemon();
   await reconciles("after the restart, before the board", A, { owedAtoms: SATS1 });
-  await waitFor("the board", (seen) => depByTx(d1.hash, seen)?.status === "leaf_boarding", { every: 100 });
+  fs.writeFileSync(leafGate, "leaf_boarding");
+  await waitForLeafGate(d1.hash, "leaf_boarding");
   await killDaemon();
   check("killed with the board in flight", depByTx(d1.hash).status === "leaf_boarding", depByTx(d1.hash).status);
   // Daemon limitation to track separately: topUpFees skips a board only
@@ -229,6 +246,7 @@ try {
   }, { every: 200 });
   await startDaemon();
   await reconciles("after the restart, the board in flight", A, { owedAtoms: SATS1, leafWalletAtoms: SATS1 });
+  fs.unlinkSync(leafGate);
   const paid1 = await waitFor("the payment", async (seen) => {
     const d = depByTx(d1.hash, seen);
     return d?.status === "minted" && d.leaf?.paid ? d : null;
@@ -428,6 +446,7 @@ try {
   console.log(`FAIL  ${e.message}`);
   failures++;
 } finally {
+  fs.rmSync(leafGate, { force: true });
   await stopChain();
   if (daemon && !exited(daemon)) process.kill(daemon.pid, "SIGTERM");
 }
